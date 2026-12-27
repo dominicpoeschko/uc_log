@@ -1722,20 +1722,30 @@ void resetKeepsTheSessionOf(Reads    reads,
            early);
 }
 
-void resetKeepsTheSession() {
-    for(auto const reads : {Reads::both, Reads::cut, Reads::chase, Reads::chaseEpochZero}) {
-        for(auto const bit : allBits) {
-            // (zeros in a session whose epoch is 0, and nothing shown behind them yet: nothing tells them from its own)
-            if(reads == Reads::chaseEpochZero && bit == Bit::late) { continue; }
-            resetKeepsTheSessionOf(reads, bit, ResetEnv::usualLag);
-        }
-        // the zeros right behind the look that shows the reset, and as late as Rings::resetQuiet allows: a pass that
-        // is still quiet makes two accesses, and two passes are
-        for(unsigned const lag : {0U, 4U}) { resetKeepsTheSessionOf(reads, Bit::early, lag, true); }
-        // (the same from the reset's beginning, the look anywhere in between)
-        resetKeepsTheSessionOf(reads, Bit::early, 5);
+// CPU-bound and slow under the sanitizers: one case per kind of read, side by side under "ctest -j".
+void resetKeepsTheSessionReading(Reads reads) {
+    for(auto const bit : allBits) {
+        // (zeros in a session whose epoch is 0, and nothing shown behind them yet: nothing tells them from its own)
+        if(reads == Reads::chaseEpochZero && bit == Bit::late) { continue; }
+        resetKeepsTheSessionOf(reads, bit, ResetEnv::usualLag);
     }
-    // a reset that is over shows once: the passes wait for what its memory may still do, none lost for it
+    // the zeros right behind the look that shows the reset, and as late as Rings::resetQuiet allows: a pass that
+    // is still quiet makes two accesses, and two passes are
+    for(unsigned const lag : {0U, 4U}) { resetKeepsTheSessionOf(reads, Bit::early, lag, true); }
+    // (the same from the reset's beginning, the look anywhere in between)
+    resetKeepsTheSessionOf(reads, Bit::early, 5);
+}
+
+void resetKeepsTheSessionBoth() { resetKeepsTheSessionReading(Reads::both); }
+
+void resetKeepsTheSessionCut() { resetKeepsTheSessionReading(Reads::cut); }
+
+void resetKeepsTheSessionChase() { resetKeepsTheSessionReading(Reads::chase); }
+
+void resetKeepsTheSessionEpochZero() { resetKeepsTheSessionReading(Reads::chaseEpochZero); }
+
+// a reset that is over shows once: the passes wait for what its memory may still do, none lost for it
+void resetShowsOnce() {
     ResetBench b;
     b.target.boot();
     auto rings = b.open();
@@ -1818,13 +1828,23 @@ void resetThenBootOf(Reads reads,
     CHECKF(newWrong == 0, "bit %d: every byte of the new boot once (%u runs not)", which, newWrong);
 }
 
-void resetThenBoot() {
-    for(auto const reads : {Reads::both, Reads::cut, Reads::chase}) {
-        for(bool const insideAPass : {false, true}) {
-            for(auto const bit : allBits) { resetThenBootOf(reads, insideAPass, bit); }
-        }
-    }
+// (cases side by side, as resetKeepsTheSession's)
+void resetThenBootReading(Reads reads,
+                          bool  insideAPass) {
+    for(auto const bit : allBits) { resetThenBootOf(reads, insideAPass, bit); }
 }
+
+void resetThenBootBoth() { resetThenBootReading(Reads::both, false); }
+
+void resetThenBootBothInside() { resetThenBootReading(Reads::both, true); }
+
+void resetThenBootCut() { resetThenBootReading(Reads::cut, false); }
+
+void resetThenBootCutInside() { resetThenBootReading(Reads::cut, true); }
+
+void resetThenBootChase() { resetThenBootReading(Reads::chase, false); }
+
+void resetThenBootChaseInside() { resetThenBootReading(Reads::chase, true); }
 
 // a session opened while the core is in its reset: not on the zeros, but on the block as it is behind them - whoever
 // looked at the core before, and took the bit
@@ -2473,36 +2493,45 @@ int main(int    argc,
     return uc_log::test::run(argc,
                              argv,
                              {
-                               {                 "stream",                  stream},
-                               {               "downRing",                downRing},
-                               {              "notABlock",               notABlock},
-                               {                    "cap",                     cap},
-                               {        "bootInsideAPass",         bootInsideAPass},
-                               {      "bootBetweenPasses",       bootBetweenPasses},
-                               {               "oddEpoch",                oddEpoch},
-                               {               "failures",                failures},
-                               {             "allotments",              allotments},
-                               {             "intoStream",              intoStream},
-                               {       "intoTakesTheRing",        intoTakesTheRing},
-                               {             "intoByTime",              intoByTime},
-                               {             "intoInTurn",              intoInTurn},
-                               {              "intoChase",               intoChase},
-                               {               "intoBoot",                intoBoot},
-                               {           "intoFailures",            intoFailures},
-                               {   "batchedEqualsClassic",    batchedEqualsClassic},
-                               {   "resetKeepsTheSession",    resetKeepsTheSession},
-                               {          "resetThenBoot",           resetThenBoot},
-                               {            "resetAtOpen",             resetAtOpen},
-                               {"swallowedAcrossSessions", swallowedAcrossSessions},
-                               {       "sessionTakenOver",        sessionTakenOver},
-                               {          "zerosFarApart",           zerosFarApart},
-                               {            "heldForGood",             heldForGood},
-                               {      "bootWithEpochZero",       bootWithEpochZero},
-                               {                "powerOn",                 powerOn},
-                               {      "resetAtADownWrite",       resetAtADownWrite},
-                               {    "blockBehindTheEpoch",     blockBehindTheEpoch},
-                               {           "intoUnfenced",            intoUnfenced},
-                               {              "intoPaced",               intoPaced},
-                               {        "intoPacedGroups",         intoPacedGroups},
+                               {                       "stream",                        stream},
+                               {                     "downRing",                      downRing},
+                               {                    "notABlock",                     notABlock},
+                               {                          "cap",                           cap},
+                               {              "bootInsideAPass",               bootInsideAPass},
+                               {            "bootBetweenPasses",             bootBetweenPasses},
+                               {                     "oddEpoch",                      oddEpoch},
+                               {                     "failures",                      failures},
+                               {                   "allotments",                    allotments},
+                               {                   "intoStream",                    intoStream},
+                               {             "intoTakesTheRing",              intoTakesTheRing},
+                               {                   "intoByTime",                    intoByTime},
+                               {                   "intoInTurn",                    intoInTurn},
+                               {                    "intoChase",                     intoChase},
+                               {                     "intoBoot",                      intoBoot},
+                               {                 "intoFailures",                  intoFailures},
+                               {         "batchedEqualsClassic",          batchedEqualsClassic},
+                               {     "resetKeepsTheSessionBoth",      resetKeepsTheSessionBoth},
+                               {      "resetKeepsTheSessionCut",       resetKeepsTheSessionCut},
+                               {    "resetKeepsTheSessionChase",     resetKeepsTheSessionChase},
+                               {"resetKeepsTheSessionEpochZero", resetKeepsTheSessionEpochZero},
+                               {               "resetShowsOnce",                resetShowsOnce},
+                               {            "resetThenBootBoth",             resetThenBootBoth},
+                               {      "resetThenBootBothInside",       resetThenBootBothInside},
+                               {             "resetThenBootCut",              resetThenBootCut},
+                               {       "resetThenBootCutInside",        resetThenBootCutInside},
+                               {           "resetThenBootChase",            resetThenBootChase},
+                               {     "resetThenBootChaseInside",      resetThenBootChaseInside},
+                               {                  "resetAtOpen",                   resetAtOpen},
+                               {      "swallowedAcrossSessions",       swallowedAcrossSessions},
+                               {             "sessionTakenOver",              sessionTakenOver},
+                               {                "zerosFarApart",                 zerosFarApart},
+                               {                  "heldForGood",                   heldForGood},
+                               {            "bootWithEpochZero",             bootWithEpochZero},
+                               {                      "powerOn",                       powerOn},
+                               {            "resetAtADownWrite",             resetAtADownWrite},
+                               {          "blockBehindTheEpoch",           blockBehindTheEpoch},
+                               {                 "intoUnfenced",                  intoUnfenced},
+                               {                    "intoPaced",                     intoPaced},
+                               {              "intoPacedGroups",               intoPacedGroups},
     });
 }

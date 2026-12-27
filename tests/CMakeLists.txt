@@ -240,7 +240,8 @@ uc_log_add_test(
     stream
     namesAndDown
     corruptOffsets)
-# the same reading as a core without allocation or exceptions, as a debug probe runs it (src/uc_log/host_rtt/Rings.hpp)
+# the same reading as a core without allocation or exceptions, as a debug probe runs it (src/uc_log/host_rtt/Rings.hpp);
+# resetKeepsTheSession* and resetThenBoot* are CPU-bound sweeps, split so that each part ends far below the limit in CI
 uc_log_add_test(
     uc_log_test_host_rtt_rings
     host_rtt_rings_tests.cpp
@@ -264,8 +265,17 @@ uc_log_add_test(
     intoBoot
     intoFailures
     batchedEqualsClassic
-    resetKeepsTheSession
-    resetThenBoot
+    resetKeepsTheSessionBoth
+    resetKeepsTheSessionCut
+    resetKeepsTheSessionChase
+    resetKeepsTheSessionEpochZero
+    resetShowsOnce
+    resetThenBootBoth
+    resetThenBootBothInside
+    resetThenBootCut
+    resetThenBootCutInside
+    resetThenBootChase
+    resetThenBootChaseInside
     resetAtOpen
     swallowedAcrossSessions
     sessionTakenOver
