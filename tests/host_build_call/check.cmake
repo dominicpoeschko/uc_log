@@ -15,10 +15,16 @@ if(NOT configured EQUAL 0)
 endif()
 
 set(expected_targets uc_log_printer uc_log_probe_tool) # the first one names the shared tree
-# sorted; aglio: the printer reads what the target's aglio writes; cmake_helpers: the flags it is compiled with; the
-# USE_FORCE_FETCH and USE_GIT_* switches: which packages it is built from
-set(expected_forwarded CMAKE_BUILD_TYPE FETCHCONTENT_SOURCE_DIR_AGLIO FETCHCONTENT_SOURCE_DIR_CMAKE_HELPERS
-                       USE_FORCE_FETCH USE_GIT_BRANCH USE_GIT_TAG)
+# sorted; aglio: the printer reads what the target's aglio writes; cmake_helpers: the flags it is compiled with; slook:
+# how it finds a probe; the USE_FORCE_FETCH and USE_GIT_* switches: which packages it is built from
+set(expected_forwarded
+    CMAKE_BUILD_TYPE
+    FETCHCONTENT_SOURCE_DIR_AGLIO
+    FETCHCONTENT_SOURCE_DIR_CMAKE_HELPERS
+    FETCHCONTENT_SOURCE_DIR_SLOOK
+    USE_FORCE_FETCH
+    USE_GIT_BRANCH
+    USE_GIT_TAG)
 foreach(what IN ITEMS targets forwarded)
     file(READ "${WORK}/${what}" got)
     if(NOT got STREQUAL expected_${what})

@@ -391,7 +391,7 @@ parse(std::span<std::string const> args) {
                 return std::unexpected{fmt::format("--ask {:?} is no address[:port]", value)};
             }
             request.ask.push_back(
-              AskAt{.address = at->host, .port = at->port.value_or(discovery::port)});
+              AskAt{.address = at->host, .port = at->port.value_or(slook::defaultPort)});
         } else if(option == "--ram_image") {
             request.ramImage = true;
         } else if(option == "--line") {
@@ -609,30 +609,39 @@ Exit run(std::span<std::string const>                 args,
         auto const  found = Transport::search(request.ask);
         std::string json;
         for(auto const& f : found) {
+            auto const info = f.info.value_or(discovery::ProbeInfo{});
             if(request.json) {
                 json += fmt::format(
-                  "{}{{\"on\":\"net\",\"serial\":\"{:08X}\",\"name\":{},\"address\":{},"
-                  "\"control_port\":{},\"stream_port\":{},\"sessions\":{},\"build\":{},"
-                  "\"same_protocol\":{}}}",
+                  "{}{{\"on\":\"net\",\"serial\":\"{}\",\"name\":{},\"address\":{},"
+                  "\"control_port\":{},\"stream_port\":{},\"page_port\":{},\"sessions\":{},"
+                  "\"build\":{},\"same_protocol\":{}}}",
                   json.empty() ? "" : ",",
-                  f.answer.serial,
-                  Detail::quoted(f.answer.name.view()),
+                  f.serialText(),
+                  Detail::quoted(f.name),
                   Detail::quoted(f.address),
-                  f.answer.controlPort,
-                  f.answer.streamPort,
-                  f.answer.sessions,
-                  Detail::quoted(f.answer.build.view()),
+                  f.controlPort,
+                  info.streamPort,
+                  info.pagePort,
+                  info.sessions,
+                  Detail::quoted(info.build.view()),
                   !f.otherSchema());
+            } else if(!f.info) {
+                say(fmt::format(
+                  "net {} at {} (control {}) - another version of the probe protocol than this "
+                  "program's, its serial number and build not known",
+                  f.name,
+                  f.address,
+                  f.controlPort));
             } else {
-                say(fmt::format("net {:08X} {} at {} (control {}, stream {}): {} session{}, {}{}",
-                                f.answer.serial,
-                                f.answer.name.view(),
+                say(fmt::format("net {} {} at {} (control {}, stream {}): {} session{}, {}{}",
+                                f.serialText(),
+                                f.name,
                                 f.address,
-                                f.answer.controlPort,
-                                f.answer.streamPort,
-                                f.answer.sessions,
-                                f.answer.sessions == 1 ? "" : "s",
-                                f.answer.build.view(),
+                                f.controlPort,
+                                info.streamPort,
+                                info.sessions,
+                                info.sessions == 1 ? "" : "s",
+                                info.build.view(),
                                 f.otherSchema()
                                   ? " - another version of the probe protocol than this program's"
                                   : ""));

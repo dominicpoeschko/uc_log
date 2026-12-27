@@ -76,7 +76,7 @@ struct FirmwareCheck {
         } else if(auto const running = waitForId
                                        ? awaitRunning(*image, ramImage, read, places, leave)
                                        : lookAt(*image, read, places);
-                  running.table == TableInUse::another)
+                  running.table == TableInUse::another && places.vectors)
         {
             if(leave && leave()) { return; }
             auto const crc = printer::imageCrc(*image);
@@ -224,11 +224,12 @@ struct FirmwareCheck {
                                                 ImagePlaces const&          places,
                                                 TableInUse                  table,
                                                 std::string&                text) {
-        auto const crc  = printer::imageCrc(image);
-        auto const want = places.buildId ? buildIdNoteOf(image, places.buildId->note)
-                                         : std::optional<std::span<std::byte const>>{};
+        auto const crc    = printer::imageCrc(image);
+        auto const noteAt = places.buildId ? places.buildId->note : 0U;   // read only with a `want`
+        auto const want   = places.buildId ? buildIdNoteOf(image, noteAt)
+                                           : std::optional<std::span<std::byte const>>{};
         std::array<std::byte, uc_log::Detail::buildIdHashAt + uc_log::Detail::buildIdBytes> note{};
-        if(table != TableInUse::ours || !want || !read(places.buildId->note, std::span{note})) {
+        if(table != TableInUse::ours || !want || !read(noteAt, std::span{note})) {
             text = fmt::format(
               "firmware not checked: {} is a RAM image (build {:08x}), and RAM "
               "changes as it runs{}",
@@ -253,7 +254,7 @@ struct FirmwareCheck {
           hexFile,
           crc,
           builtAt(hexFile),
-          places.buildId->note);
+          noteAt);
         return {.state = State::different, .build = crc};
     }
 

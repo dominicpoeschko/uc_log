@@ -61,7 +61,6 @@
 #include <memory>
 #include <mp-units/systems/si.h>
 #include <optional>
-#include <random>
 #include <span>
 #include <stdexcept>
 #include <stop_token>
@@ -91,12 +90,10 @@ struct TcpConnector {
         return std::make_unique<TcpChannel>(host, port, connectTimeout);
     }
 
-    /// A search for probes: from a UDP socket of this machine, to the group every probe joins.
+    /// A search for probes: from a UDP socket of this machine, to slook's group, which every probe joins.
     static std::unique_ptr<DatagramPort> datagrams() { return std::make_unique<UdpDatagrams>(); }
 
-    static std::vector<AskAt> searchAt() {
-        return {AskAt{.address = std::string{discovery::group}}};
-    }
+    static std::vector<AskAt> searchAt() { return {AskAt{}}; }
 
     /// Both channels of a session with the probe on USB that `probe` names (its serial number; empty: the one there is).
     static UsbChannels usb(std::string const& probe) { return openUsb(probe); }
@@ -202,11 +199,11 @@ public:
         std::vector<Probe> out;
         for(auto const& found : search()) {
             out.push_back(
-              Probe{.serialNumber = found.answer.serial,
+              Probe{.serialNumber = found.info ? found.info->serial : 0,
                     .product      = fmt::format("Kvasir probe at {}{}",
                                                 found.address,
                                                 found.otherSchema() ? ", another protocol" : ""),
-                    .nickName     = std::string{found.answer.name.view()},
+                    .nickName     = found.name,
                     .onUsb        = false,
                     .kvasir       = true});
         }
@@ -234,7 +231,7 @@ public:
             auto const port  = Connector::datagrams();
             auto       askAt = Connector::searchAt();
             askAt.insert(askAt.end(), more.begin(), more.end());
-            return findProbes(*port, askAt, searchWait, std::random_device{}());
+            return findProbes(*port, askAt, searchWait);
         } else {
             return {};
         }
@@ -828,10 +825,11 @@ private:
         auto const picked = pick(search(), connection.probe);
         if(!picked) { throw LinkError{picked.error()}; }
         return Endpoint{.host    = picked->address,
-                        .control = picked->answer.controlPort,
-                        .stream  = picked->answer.streamPort,
-                        .probe   = connection.probe,
-                        .usb     = false};
+                        .control = picked->controlPort,
+                        // not known: another protocol, which the control channel's hello says
+                        .stream = picked->info ? picked->info->streamPort : std::uint16_t{},
+                        .probe  = connection.probe,
+                        .usb    = false};
     }
 
     // The key in the file `path` names; nullopt: no file named. What the file holds is never said.

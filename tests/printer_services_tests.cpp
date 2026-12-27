@@ -194,9 +194,9 @@ struct LedgerBuild {
     static constexpr std::uint32_t movedTo  = 0x2007'9790U;   // where a rebuilt map has the ledger
     static constexpr std::uint32_t epoch    = 0x1234'5678U;
 
-    fs::path                          map;
-    fs::path                          hexPath;
-    std::optional<fs::file_time_type> firstMap{};
+    fs::path           map;
+    fs::path           hexPath;
+    fs::file_time_type firstMap{timeOfNew(map)};
 
     // what the target's memory holds
     std::atomic<std::uint32_t> vtor{tableAt};
@@ -234,8 +234,7 @@ struct LedgerBuild {
           "10000004 10000004        0     1         _LINKER_build_id_ = .\n"
           "10000000 10000000        0     1         _LINKER_vectors_start_ = .\n",
           ledger);
-        if(!firstMap) { firstMap = fs::last_write_time(map); }
-        fs::last_write_time(map, *firstMap + at);
+        fs::last_write_time(map, firstMap + at);
     }
 
     // the note's hash: `first`, then A1 A2 ... B3; nullopt: no note, a hex file of another layout
@@ -256,10 +255,16 @@ struct LedgerBuild {
                                       ":0400000001020304F2\n"
                                       ":00000001FF\n";
         }
-        fs::last_write_time(hexPath, firstMap.value() + at);
+        fs::last_write_time(hexPath, firstMap + at);
     }
 
 private:
+    // creates the file, empty
+    static fs::file_time_type timeOfNew(fs::path const& file) {
+        std::ofstream{file}.close();
+        return fs::last_write_time(file);
+    }
+
     uc_log::printer::TargetPort::Result answer(std::span<uc_log::printer::TargetOp const> ops) {
         uc_log::printer::Clock::sleep_for(1ms);
         ++looks;

@@ -86,7 +86,7 @@ find_or_fetch_package(
     GIT_REPOSITORY
     https://github.com/dominicpoeschko/aglio.git
     GIT_TAG
-    v0.3.6
+    v0.4.0
     GIT_BRANCH
     master)
 
@@ -260,12 +260,30 @@ if(UC_LOG_BUILD_PRINTER)
             endforeach()
         endif()
 
+        # slook: how a Kvasir debug probe is found on the network (host/uc_log/probe/Finder.hpp). The core only, over
+        # the aglio above; its Kvasir adapter is the probe firmware's.
+        find_or_fetch_package(
+            slook
+            GIT_REPOSITORY
+            https://github.com/dominicpoeschko/slook.git
+            GIT_TAG
+            v0.1.0
+            GIT_BRANCH
+            master)
+
         # A Kvasir debug probe as the printer's second way to a target (host/uc_log/probe/): the wire protocol both ends
         # compile (src/uc_log/probe/Wire.hpp, aglio with mp-units quantities) and its client. A target of its own: only
         # what talks to a probe pays for mp-units' headers.
         add_library(uc_log_probe INTERFACE)
-        target_link_libraries(uc_log_probe INTERFACE uc_log::host mp-units::mp-units Boost::asio Boost::hash2 fmt::fmt
-                                                     Threads::Threads)
+        target_link_libraries(
+            uc_log_probe
+            INTERFACE uc_log::host
+                      slook::slook
+                      mp-units::mp-units
+                      Boost::asio
+                      Boost::hash2
+                      fmt::fmt
+                      Threads::Threads)
         target_compile_definitions(uc_log_probe INTERFACE AGLIO_USE_MP_UNITS)
         add_library(uc_log::probe ALIAS uc_log_probe)
 
@@ -439,6 +457,7 @@ if(UC_LOG_BUILD_PRINTER)
             CMAKE_BUILD_TYPE
             FETCHCONTENT_SOURCE_DIR_AGLIO
             FETCHCONTENT_SOURCE_DIR_CMAKE_HELPERS
+            FETCHCONTENT_SOURCE_DIR_SLOOK
             USE_FORCE_FETCH
             USE_GIT_BRANCH
             USE_GIT_TAG)

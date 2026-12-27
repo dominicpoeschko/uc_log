@@ -6,6 +6,7 @@
 #include "support/Check.hpp"
 #include "support/FakeProbe.hpp"
 #include "support/HexFile.hpp"
+#include "support/SearchedProbe.hpp"
 #include "uc_log/printer/Clock.hpp"
 #include "uc_log/printer/HexImage.hpp"
 #include "uc_log/printer/Le32.hpp"
@@ -76,14 +77,10 @@ struct FakeConnector {
         void send(AskAt const&               to,
                   std::span<std::byte const> bytes) override {
             at->asked.push_back(to);
-            auto const nonce = discovery::parseQuestion(bytes);
-            if(!nonce || !queue.empty()) { return; }
+            if(!queue.empty()) { return; }
             for(auto const& f : at->answering) {
-                auto answer  = f.answer;
-                answer.nonce = *nonce;
-                std::array<std::byte, discovery::answerMostBytes> out{};
-                auto const written = std::span{out}.first(discovery::write(answer, out));
-                queue.emplace_back(written.begin(), written.end());
+                queue.push_back(
+                  uc_log_test_probe::answerOf(uc_log_test_probe::serviceOf(f), bytes));
             }
         }
 
@@ -101,9 +98,7 @@ struct FakeConnector {
 
     static std::unique_ptr<DatagramPort> datagrams() { return std::make_unique<Datagrams>(); }
 
-    static std::vector<AskAt> searchAt() {
-        return {AskAt{.address = std::string{discovery::group}}};
-    }
+    static std::vector<AskAt> searchAt() { return {AskAt{}}; }
 
     static UsbChannels usb(std::string const& named) {
         at->usbAsked  = named;
@@ -119,14 +114,15 @@ FoundProbe found(std::string_view address,
                  std::string_view name,
                  std::uint64_t    hash = schemaHash) {
     return FoundProbe{
-      .address = std::string{address},
-      .answer  = discovery::Answer{.schemaHash  = hash,
-                             .serial      = serial,
-                             .controlPort = 15373,
-                             .streamPort  = 15374,
-                             .sessions    = 1,
-                             .name        = discovery::Name::of(name),
-                             .build       = discovery::Build::of("fake build")}
+      .address     = std::string{address},
+      .name        = std::string{name},
+      .controlPort = 15373,
+      .info        = discovery::ProbeInfo{.schemaHash = hash,
+                                 .serial     = serial,
+                                 .streamPort = 15374,
+                                 .pagePort   = 80,
+                                 .sessions   = 1,
+                                 .build      = Text<discovery::buildBytes>::of("fake build")}
     };
 }
 
@@ -985,9 +981,9 @@ void list() {
                  == std::vector<std::string>{"no Kvasir probe answered on the network, none "
                                              "on USB"},
           "nothing there: said, and done");
-    CHECK(bench.reached.asked.size() == 1 && bench.reached.asked[0].address == discovery::group
-            && bench.reached.asked[0].port == discovery::port,
-          "one question, to the probes' group");
+    CHECK(bench.reached.asked.size() == 1 && bench.reached.asked[0].address == "239.255.13.37"
+            && bench.reached.asked[0].port == 7331,
+          "one question, to slook's group");
 
     bench.reached.answering = {found("192.0.2.21", 0x5100'0001, "probe-a"),
                                found("192.0.2.22", 0x5100'0002, "probe-b", 0x1234)};
@@ -998,10 +994,9 @@ void list() {
     CHECK(bench.run({"list", "--ask", "192.0.2.40", "--ask", "192.0.2.41:4102"}) == Exit::done,
           "list: done");
     CHECK(bench.reached.asked.size() == 3 && bench.reached.asked[1].address == "192.0.2.40"
-            && bench.reached.asked[1].port == discovery::port
-            && bench.reached.asked[2].address == "192.0.2.41"
+            && bench.reached.asked[1].port == 7331 && bench.reached.asked[2].address == "192.0.2.41"
             && bench.reached.asked[2].port == 4102,
-          "--ask: those addresses are asked too, on the probes' port or the one given");
+          "--ask: those addresses are asked too, on slook's port or the one given");
     CHECK(bench.said.size() == 3
             && bench.said[0]
                  == "net 51000001 probe-a at 192.0.2.21 (control 15373, stream 15374): 1 session, fake "
@@ -1017,12 +1012,26 @@ void list() {
       bench.run({"list", "--json"}) == Exit::done && bench.said.size() == 1
         && bench.said[0]
              == R"({"probes":[{"on":"net","serial":"51000001","name":"probe-a","address":)"
-                R"("192.0.2.21","control_port":15373,"stream_port":15374,"sessions":1,"build":)"
+                R"("192.0.2.21","control_port":15373,"stream_port":15374,"page_port":80,"sessions":1,"build":)"
                 R"("fake build","same_protocol":true},{"on":"net","serial":"51000002","name":)"
                 R"("probe-b","address":"192.0.2.22","control_port":15373,"stream_port":15374,)"
-                R"("sessions":1,"build":"fake build","same_protocol":false},{"on":"usb","serial":)"
+                R"("page_port":80,"sessions":1,"build":"fake build","same_protocol":false},{"on":"usb","serial":)"
                 R"("00C0FFEE","where":"bus 3 port 1.4","product":"Kvasir Probe"}]})",
       "as JSON: one object with all of them");
+
+    // a probe that says of itself what this program does not know
+    bench.reached.answering = {
+      FoundProbe{.address = "192.0.2.23", .name = "newer", .controlPort = 15373}
+    };
+    bench.reached.onUsb.clear();
+    CHECK(
+      bench.run({"list"}) == Exit::done && bench.said.size() == 1
+        && bench.said[0].starts_with("net newer at 192.0.2.23 (control 15373) - another version"),
+      "listed, where it is, and why no more is said");
+    CHECK(bench.run({"list", "--json"}) == Exit::done && bench.said.size() == 1
+            && bench.said[0].contains(R"("serial":"","name":"newer","address":"192.0.2.23")")
+            && bench.said[0].contains(R"("same_protocol":false)"),
+          "as JSON: no serial number, another protocol");
 }
 
 }   // namespace

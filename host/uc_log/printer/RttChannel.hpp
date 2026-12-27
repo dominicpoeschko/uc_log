@@ -139,8 +139,9 @@ namespace uc_log { namespace printer {
             auto const  decode = [&] {
                 std::span<std::byte const> remaining{buffer};
                 while(true) {
-                    if(cutEnd_ && cutHere(positionOf(remaining.size()))) {
+                    if(cutEnd_ && cutHere(positionOf(remaining.size()), *cutEnd_)) {
                         if(!decodeAtCut(remaining,
+                                        *cutEnd_,
                                         unparsedTotal,
                                         printF,
                                         channelId,
@@ -194,10 +195,11 @@ namespace uc_log { namespace printer {
                     auto const  age = std::chrono::duration_cast<std::chrono::milliseconds>(
                       Clock::now() - lastValidRead);
                     do {
-                        auto const at      = positionOf(buffer.size());
-                        bool const cut     = cutEnd_ && cutHere(at);
+                        auto const at = positionOf(buffer.size());
+                        auto const cutEnd
+                          = cutEnd_ && cutHere(at, *cutEnd_) ? cutEnd_ : std::nullopt;
                         auto const head    = dropHeadFrame();
-                        auto const damaged = cut ? leaveOut(at, head) : head;
+                        auto const damaged = cutEnd ? leaveOut(at, head, *cutEnd) : head;
                         dropped += damaged;
                         frames += damaged != 0 ? 1U : 0U;
                         decode();
@@ -242,17 +244,19 @@ namespace uc_log { namespace printer {
         }
 
         // Whether bytes that are no record and begin at `position` are what a full ring cut (cutsAtFullRing): in the reach
-        // in front of its end, or in the one behind it right after others it cut (a tail read in pieces).
-        [[nodiscard]] bool cutHere(std::size_t position) const {
-            return position + cutReach > *cutEnd_
-                && (position <= *cutEnd_ || (position == cutTo_ && position < *cutEnd_ + cutReach));
+        // in front of its end `cutEnd`, or in the one behind it right after others it cut (a tail read in pieces).
+        [[nodiscard]] bool cutHere(std::size_t position,
+                                   std::size_t cutEnd) const {
+            return position + cutReach > cutEnd
+                && (position <= cutEnd || (position == cutTo_ && position < cutEnd + cutReach));
         }
 
         // Bytes that are no record from a `position` that is cutHere(). Returns how many of them are out of the cut's
         // reach: damage - and the place is behind the channel.
         std::size_t leaveOut(std::size_t position,
-                             std::size_t bytes) {
-            auto const cut = std::min(bytes, *cutEnd_ + cutReach - position);
+                             std::size_t bytes,
+                             std::size_t cutEnd) {
+            auto const cut = std::min(bytes, cutEnd + cutReach - position);
             cutBytes_ += cut;
             cutTo_ = position + cut;
             if(cut != bytes) { cutEnd_.reset(); }
@@ -281,6 +285,7 @@ namespace uc_log { namespace printer {
         template<typename PrintF,
                  typename ErrorMessageF>
         bool decodeAtCut(std::span<std::byte const>&            remaining,
+                         std::size_t                            cutEnd,
                          std::size_t&                           damaged,
                          PrintF&                                printF,
                          std::size_t                            channelId,
@@ -298,7 +303,7 @@ namespace uc_log { namespace printer {
               },
               frameCheck);
             remaining = parsed.remaining;
-            if(parsed.discarded != 0) { damaged += leaveOut(from, parsed.discarded); }
+            if(parsed.discarded != 0) { damaged += leaveOut(from, parsed.discarded, cutEnd); }
             if(!parsed.message) { return false; }
             lastValidRead = Clock::now();
             printF(channelId, *parsed.message, parsed.catalogId);

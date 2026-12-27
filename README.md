@@ -375,9 +375,10 @@ J-Link and its DLL; `--backend probe --usb_probe any|<serial>` (keyword `USB_PRO
 `-DKVASIR_DEBUG_PROBE=usb` or `usb:<serial>`) reaches it on USB - the one probe there is, or the one with that serial
 number (eight hexadecimal digits, as the printer writes it: `--usb_probe 00C0FFEE`). With `--usb_probe` a `--host` and
 a `--probe` beside it are a J-Link's, and the printer leaves them. With
-neither `--host` nor `--usb_probe` the printer searches: one UDP question to the group 239.255.13.37, port 15375
-(`src/uc_log/probe/Discovery.hpp`), and every probe on the link answers with its name, serial number, build, ports and
-the hash of its `Wire.hpp`. `--probe <name or serial number>` (decimal, or 8 hex digits; keyword `JLINK_PROBE`; a
+neither `--host` nor `--usb_probe` the printer searches with [slook](https://github.com/dominicpoeschko/slook), the
+multicast service discovery (UDP port 7331, group 239.255.13.37): it asks for the services `kvasir-probe.#`, and every
+probe on the link answers with its name, ports, serial number, build and the hash of its `Wire.hpp`
+(`src/uc_log/probe/Discovery.hpp`). `--probe <name or serial number>` (decimal, or 8 hex digits; keyword `JLINK_PROBE`; a
 Kvasir tree: `-DKVASIR_DEBUG_PROBE=net:<name or serial number>`, `net` for the only one)
 takes the one it names, after the search's second (two probes may share a name - a host name set in their settings -
 and one probe's serial number may be another's name: a name that names two is refused); without it the only one that

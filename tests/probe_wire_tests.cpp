@@ -13,6 +13,8 @@
 #include <initializer_list>
 #include <mp-units/systems/si.h>
 #include <optional>
+#include <slook/slook.hpp>
+#include <slook/std_lookup.hpp>
 #include <span>
 #include <string>
 #include <string_view>
@@ -60,8 +62,8 @@ bool inWireText(std::string_view what) {
 void hashedText() {
     CHECK(inWireText("struct Wire") && inWireText("using Frame") && inWireText("using Preamble"),
           "the messages, the frame's and the preamble's names");
-    CHECK(!inWireText("KvUpdate") && !inWireText("KvProbe?") && !inWireText("KvProbe!"),
-          "not the update's opening nor the search's magics");
+    CHECK(!inWireText("KvUpdate") && !inWireText("ProbeInfo"),
+          "not the update's opening nor what a search learns");
     CHECK(!inWireText("struct Preamble") && !inWireText("struct Framing")
             && !inWireText("struct Rpc"),
           "not the preamble's, the framing's or the requests' own code");
@@ -537,73 +539,45 @@ static_assert(parseDebugKey("80000000000000000000000000000000")
                             0x8000},
               "the first is bits 127:124, KEYn_7's top");
 
-// ---- the search (Discovery.hpp): a question, an answer, and what is neither
+// ---- what a probe says of itself to a search (Discovery.hpp)
 namespace D = discovery;
-// an answer's fixed part counted by hand: the magic (8), the nonce (4), the schema hash (8), the serial number (4), the
-// two ports (2 each), the sessions (1); then the name and the build stamp, each a length byte and that many bytes
-constexpr std::size_t answerFixedBytes{8 + 4 + 8 + 4 + 2 + 2 + 1};
-static_assert(D::questionBytes == 12
-              && D::answerMostBytes == answerFixedBytes + (1 + 32) + (1 + 128));
 static_assert(D::nameBytes == Limit::name && D::buildBytes == Limit::build,
-              "an answer carries what the Welcome does");
-static_assert(D::parseQuestion(D::question(0xA1B2'C3D4)) == 0xA1B2'C3D4U);
-static_assert(D::question(0x0403'0201)[8] == std::byte{1}
-                && D::question(0x0403'0201)[11] == std::byte{4},
-              "the nonce, low byte first");
-static_assert(D::Name::of("0123456789abcdef0123456789abcdefXYZ").view()
-                == "0123456789abcdef0123456789abcdef",
-              "a name longer than 32 bytes: cut");
-static_assert(D::Build::of(std::string_view{
-                             "app_firmware(0.1.0+0123456789abcdef0123456789abcdef01234567.dirty "
-                             "2000-01-01 00:00:00 sanitize/size Clang-23.1.5)"})
-                  .view()
-                  .size()
-                == 113,
-              "a build stamp with a whole git hash: whole");
+              "a search tells what the Welcome does");
+static_assert(slook::nameMatches(D::everyProbe,
+                                 "kvasir-probe.lab")
+                && D::everyProbe.starts_with(D::servicePrefix),
+              "the question for every probe finds a probe's service");
+static_assert(D::servicePrefix.size() + D::nameBytes <= slook::maxNameSize,
+              "the longest name's service fits slook's name");
 
-void searchMessages() {
-    D::Answer const                           answer{.nonce       = 0xA1B2'C3D4,
-                                                     .schemaHash  = schemaHash,
-                                                     .serial      = 0x5100'0001,
-                                                     .controlPort = 15373,
-                                                     .streamPort  = 15374,
-                                                     .sessions    = 3,
-                                                     .name        = D::Name::of("probe-51000001"),
-                                                     .build       = D::Build::of("v1.2-3-gabcdef")};
-    std::array<std::byte, D::answerMostBytes> out{};
-    auto const                                size = D::write(answer, out);
-    CHECK(size == answerFixedBytes + 2 + 14 + 14, "the fixed part, two lengths, the two texts");
-    auto const bytes = std::span<std::byte const>{out}.first(size);
-    CHECK(D::parseAnswer(bytes) == answer, "there and back");
-    CHECK(out[0] == std::byte{'K'} && out[7] == std::byte{'!'} && out[8] == std::byte{0xD4}
-            && out[20] == std::byte{0x01} && out[24] == std::byte{0x0D}
-            && out[25] == std::byte{0x3C},
-          "the magic, the nonce and the hash low byte first, then the serial number");
-    for(std::size_t n = 0; n < size; ++n) {
-        if(D::parseAnswer(bytes.first(n))) {
-            CHECKF(false, "%zu of %zu bytes is no answer", n, size);
-            break;
-        }
+void searchInfo() {
+    D::ProbeInfo const info{.schemaHash = 0x0807'0605'0403'0201,
+                            .serial     = 0x0C0B'0A09,
+                            .streamPort = 0x0E0D,
+                            .pagePort   = 0x100F,
+                            .sessions   = 0x11,
+                            .build      = Text<D::buildBytes>::of("v1")};
+    auto const         said = slook::infoOf<slook::StdVector>(info);
+    // counted by hand: the members in their order, each low byte first, the build stamp's length in four bytes
+    std::vector<std::byte> bytes;
+    for(std::uint8_t b = 1; b != 0x12; ++b) { bytes.push_back(std::byte{b}); }
+    for(int const b : {2, 0, 0, 0, int{'v'}, int{'1'}}) {
+        bytes.push_back(static_cast<std::byte>(b));
     }
-    std::array<std::byte, D::answerMostBytes + 1> longer{};
-    std::ranges::copy(bytes, longer.begin());
-    CHECK(!D::parseAnswer(std::span{longer}.first(size + 1)), "a byte left over: no answer");
-    auto other = out;
-    other[7]   = std::byte{'?'};
-    CHECK(!D::parseAnswer(std::span{other}.first(size)), "a question's magic: no answer");
-    CHECK(!D::parseQuestion(bytes) && !D::parseAnswer(D::question(1)), "neither is the other");
-    other                   = out;
-    other[answerFixedBytes] = std::byte{33};   // a name longer than an answer carries
-    CHECK(!D::parseAnswer(std::span{other}.first(size)), "a name longer than 32 bytes: no answer");
-    other                            = out;
-    other[answerFixedBytes + 1 + 14] = std::byte{129};   // the build stamp's length
-    CHECK(!D::parseAnswer(std::span{other}.first(size)),
-          "a build stamp longer than 128 bytes: no answer");
-    D::Answer widest{};
-    widest.name  = D::Name::of(std::string_view{"0123456789abcdef0123456789abcdef"});
-    widest.build = D::Build::of(std::string(D::buildBytes, 'b'));
-    CHECK(D::write(widest, out) == D::answerMostBytes,
-          "the longest answer fills the buffer exactly");
+    CHECK(said.bytes == bytes, "the bytes a probe sends");
+    CHECK(slook::readInfo<D::ProbeInfo>(said) == info, "there and back");
+
+    auto longer      = said;
+    longer.bytes[17] = std::byte{D::buildBytes + 1};
+    longer.bytes.resize(17 + 4 + D::buildBytes + 1);
+    CHECK(!slook::readInfo<D::ProbeInfo>(longer), "a build stamp longer than 128 bytes: none");
+    auto other = said;
+    ++other.shape;
+    CHECK(!slook::readInfo<D::ProbeInfo>(other), "another version of ProbeInfo: none");
+
+    D::ProbeInfo widest{.build = Text<D::buildBytes>::of(std::string(D::buildBytes, 'b'))};
+    CHECK(slook::infoOf<slook::StdVector>(widest).bytes.size() == 17 + 4 + 128,
+          "the longest build stamp is told whole");
 }
 
 void stream() {
@@ -840,7 +814,7 @@ int main() {
     preamble();
     requests();
     answers();
-    searchMessages();
+    searchInfo();
     stream();
     rttBlocks();
     profileBlocks();

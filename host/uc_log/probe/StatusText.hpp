@@ -188,7 +188,7 @@ inline std::string selfJson(HostWire::RunStart const&    start,
     }
     std::string stacks;
     for(auto const& stack : now.stacks) {
-        stacks += fmt::format("{}{{\"used\":{},\"size\":{}}}",
+        stacks += fmt::format(R"({}{{"used":{},"size":{}}})",
                               stacks.empty() ? "" : ",",
                               stack.used,
                               stack.size);

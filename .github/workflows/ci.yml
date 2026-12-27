@@ -57,8 +57,10 @@ jobs:
 
             # ccache, one cache per matrix entry: the fetched dependencies and the TUs a push did not touch compile
             # once. Restored and saved apart, so a red job still keeps what it compiled. The tree's paths are the same
-            # in every run (the container's workspace), which is what ccache's hashes of -g builds need.
+            # in every run (the container's workspace), which is what ccache's hashes of -g builds need. Not under act:
+            # its container has no node.
             - name: ccache - restore
+              if: ${{ env.ACT == '' }}
               uses: actions/cache/restore@v6
               with:
                 path: .ccache
@@ -108,7 +110,7 @@ jobs:
               run: ccache --show-stats
 
             - name: ccache - save
-              if: ${{ !cancelled() }}
+              if: ${{ !cancelled() && env.ACT == '' }}
               uses: actions/cache/save@v6
               with:
                 path: .ccache

@@ -8,6 +8,7 @@
 #include "support/FakeProbe.hpp"
 #include "support/FakeRtt.hpp"
 #include "support/HexFile.hpp"
+#include "support/SearchedProbe.hpp"
 #include "uc_log/printer/Clock.hpp"
 #include "uc_log/printer/HexImage.hpp"
 #include "uc_log/printer/Le32.hpp"
@@ -579,10 +580,9 @@ std::vector<std::byte> toVector(std::span<std::byte const> bytes) {
 struct FakeNet {
     struct Answerer {
         std::string               address{};
-        discovery::Answer         answer{};
+        FoundProbe                probe{};
         std::chrono::milliseconds delay{};
         unsigned                  times{1};
-        bool                      otherNonce{};
     };
 
     struct Pending {
@@ -596,25 +596,20 @@ struct FakeNet {
                        extra{};   // sent whatever is asked: garbage, at its time after the question
     std::vector<AskAt> asked{};
     std::vector<Pending> queue{};
-    std::uint32_t        lastNonce{};
 
     void send(AskAt const&               at,
               std::span<std::byte const> bytes) {
         asked.push_back(at);
         queue.clear();   // what came for an earlier question is gone with its search
-        auto const nonce = discovery::parseQuestion(bytes);
-        if(!nonce) { return; }
-        lastNonce      = *nonce;
         auto const now = Clock::now();
         for(auto const& a : answerers) {
-            auto answer  = a.answer;
-            answer.nonce = a.otherNonce ? *nonce + 1 : *nonce;
-            std::array<std::byte, discovery::answerMostBytes> out{};
-            auto const                                        size = discovery::write(answer, out);
+            auto const answer
+              = uc_log_test_probe::answerOf(uc_log_test_probe::serviceOf(a.probe), bytes);
+            if(answer.empty()) { continue; }
             for(unsigned i = 0; i != a.times; ++i) {
                 queue.push_back(Pending{.at    = now + a.delay + std::chrono::milliseconds{i},
                                         .from  = a.address,
-                                        .bytes = toVector(std::span{out}.first(size))});
+                                        .bytes = answer});
             }
         }
         for(auto e : extra) {
@@ -656,22 +651,22 @@ struct FakeDatagrams final : DatagramPort {
 struct SearchConnector : FakeConnector {
     static std::unique_ptr<DatagramPort> datagrams() { return std::make_unique<FakeDatagrams>(); }
 
-    static std::vector<AskAt> searchAt() {
-        return {AskAt{.address = std::string{discovery::group}}};
-    }
+    static std::vector<AskAt> searchAt() { return {AskAt{}}; }
 };
 
 using SearchingTransport = BasicProbeTransport<SearchConnector>;
 
-discovery::Answer answerOf(std::uint32_t    serial,
-                           std::string_view name,
-                           std::uint64_t    hash = schemaHash) {
-    return discovery::Answer{.schemaHash  = hash,
-                             .serial      = serial,
-                             .controlPort = 15373,
-                             .streamPort  = 15374,
-                             .name        = discovery::Name::of(name),
-                             .build       = discovery::Build::of("fake build")};
+FoundProbe probeOf(std::uint32_t    serial,
+                   std::string_view name,
+                   std::uint64_t    hash = schemaHash) {
+    return FoundProbe{
+      .name        = std::string{name},
+      .controlPort = 15373,
+      .info        = discovery::ProbeInfo{.schemaHash = hash,
+                                 .serial     = serial,
+                                 .streamPort = 15374,
+                                 .build      = Text<discovery::buildBytes>::of("fake build")}
+    };
 }
 
 void search() {
@@ -679,43 +674,53 @@ void search() {
     FakeDatagrams::net = &net;
     net.answerers      = {
       {.address = "192.0.2.21",
-       .answer  = answerOf(0x5100'0001, "probe-51000001"),
+       .probe   = probeOf(0x5100'0001, "probe-51000001"),
        .delay   = 5ms,
        .times   = 2},
       {.address = "192.0.2.22",
-       .answer  = answerOf(0x5100'0002, "probe-51000002", 0x1234),
+       .probe   = probeOf(0x5100'0002, "probe-51000002", 0x1234),
        .delay   = 30ms},
-      {.address = "192.0.2.23", .answer = answerOf(0x5100'0003, "late"), .delay = 1500ms},
-      {.address    = "192.0.2.24",
-       .answer     = answerOf(0x5100'0004, "stale"),
-       .delay      = 10ms,
-       .otherNonce = true},
+      {.address = "192.0.2.23", .probe = probeOf(0x5100'0003, "late"), .delay = 1500ms},
     };
-    // what is no answer: noise, a question (another printer's search), an answer cut short, one with a byte more
-    std::array<std::byte, discovery::answerMostBytes> full{};
-    auto const fullSize = discovery::write(answerOf(0x5100'0005, "cut"), full);
-    net.extra           = {
-      {   .at = Clock::time_point{2ms},.from = "192.0.2.30",.bytes = {std::byte{1}, std::byte{2}}             },
-      {.at    = Clock::time_point{3ms},
-       .from  = "192.0.2.31",
-       .bytes = toVector(discovery::question(7))   },
+    // what is no answer: noise, a question (another printer's search), an answer cut short, one with a byte more, and
+    // another service's announcement
+    std::vector<std::byte> question;
+    slook::StdLookup       another{
+      [&](std::optional<slook::Endpoint> const&, std::span<std::byte const> datagram) {
+          question = toVector(datagram);
+          return true;
+      }};
+    another.findServices("#", [](slook::StdService const&, slook::Endpoint const&) {});
+    auto const full
+      = uc_log_test_probe::answerOf(uc_log_test_probe::serviceOf(probeOf(0x5100'0005, "cut")),
+                                    question);
+    CHECK(full.size() > 20, "an answer to cut");
+    slook::StdService foreign{};
+    foreign.name = "bench.page";
+    foreign.port = 80;
+    auto longer  = full;
+    longer.push_back(std::byte{0});
+    net.extra = {
+      {.at = Clock::time_point{2ms}, .from = "192.0.2.30", .bytes = {std::byte{1}, std::byte{2}}},
+      {.at = Clock::time_point{3ms}, .from = "192.0.2.31", .bytes = question},
       {.at    = Clock::time_point{4ms},
        .from  = "192.0.2.32",
        .bytes = toVector(std::span{full}.first(20))},
+      {.at = Clock::time_point{6ms}, .from = "192.0.2.33", .bytes = longer},
+      {.at    = Clock::time_point{7ms},
+       .from  = "192.0.2.34",
+       .bytes = uc_log_test_probe::answerOf(foreign, question)},
     };
-    auto longer = toVector(std::span{full}.first(fullSize));
-    longer.push_back(std::byte{0});
-    net.extra.push_back({.at = Clock::time_point{6ms}, .from = "192.0.2.33", .bytes = longer});
 
     auto const begin  = Clock::now();
     auto const listed = SearchingTransport::listProbes();
     CHECK(Clock::now() - begin == SearchingTransport::searchWait,
           "the search waits its time on the printer's clock, and no longer");
     CHECK(net.asked.size() == 1 && net.asked[0].address == "239.255.13.37"
-            && net.asked[0].port == discovery::port,
-          "one question, to the probes' group and port");
+            && net.asked[0].port == 7331,
+          "one question, to slook's group and port");
     CHECK(listed.size() == 2,
-          "two probes: one answered twice, the late, stale and broken ones are not listed");
+          "two probes: one answered twice, the late and broken ones are not listed");
     if(listed.size() == 2) {
         CHECK(listed[0].serialNumber == 0x5100'0001U && listed[0].nickName == "probe-51000001"
                 && listed[0].product == "Kvasir probe at 192.0.2.21" && !listed[0].onUsb,
@@ -752,8 +757,8 @@ void search() {
     // 8 decimal digits: one probe's serial number in decimal and another's in hexadecimal
     auto const ambiguous = net.answerers;
     net.answerers        = {
-      {.address = "192.0.2.41",  .answer = answerOf(12'345'678,     "decimal"),  .delay = 5ms},
-      {.address = "192.0.2.42", .answer = answerOf(0x1234'5678, "hexadecimal"), .delay = 20ms},
+      {.address = "192.0.2.41",  .probe = probeOf(12'345'678,     "decimal"),  .delay = 5ms},
+      {.address = "192.0.2.42", .probe = probeOf(0x1234'5678, "hexadecimal"), .delay = 20ms},
     };
     said.clear();
     try {
@@ -770,7 +775,7 @@ void search() {
                              std::string_view          name,
                              std::chrono::milliseconds delay) {
         return FakeNet::Answerer{.address = std::move(address),
-                                 .answer  = answerOf(serial, name),
+                                 .probe   = probeOf(serial, name),
                                  .delay   = delay};
     };
     net.answerers = {answerer("192.0.2.43", 0x5100'0007, "deadbeef", 5ms),
@@ -794,6 +799,17 @@ void search() {
     } catch(LinkError const& e) { said = e.what(); }
     CHECK(said.contains("names 2 Kvasir probes"),
           "a name two probes' settings gave both: refused, though the first answered early");
+    // a probe whose info this program does not know: listed by its name and address, and reached there - its hello says
+    // what is wrong with it
+    net.answerers = {
+      {.address = "192.0.2.48",     .probe = FoundProbe{.name = "newer", .controlPort = 15373}},
+      {.address = "192.0.2.49", .probe = FoundProbe{.name = "newer too", .controlPort = 15373}}
+    };
+    auto const newer = SearchingTransport::search();
+    CHECK(newer.size() == 2 && newer[0].name == "newer" && newer[0].otherSchema()
+            && newer[0].serialText().empty() && names("newer", newer[0]) && !names("0", newer[0])
+            && !names("00000000", newer[0]),
+          "two probes, no serial number: found by name alone");
     net.answerers = ambiguous;
     net.answerers.resize(1);
     net.extra.clear();

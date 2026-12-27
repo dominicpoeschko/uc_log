@@ -1,8 +1,8 @@
 #pragma once
-// Kvasir debug probes found on the network (uc_log/probe/Discovery.hpp): one question to each place asked - the
-// probes' multicast group, or addresses a caller knows - and the answers that come within a bounded time on the
-// printer's clock. Each probe is listed once, however often it answers (a question to the group and to its address,
-// two of its addresses); what is no answer to this search - another nonce, bytes that are no answer - is passed over.
+// Kvasir debug probes found on the network through slook (uc_log/probe/Discovery.hpp): one question to each place asked -
+// slook's multicast group, or addresses a caller knows - and the answers that come within a bounded time on the
+// printer's clock. A probe answers the port that asked. Each probe is listed once, however often it answers (a question
+// to the group and to its address, two of its addresses); what is no answer is passed over.
 //
 // The datagrams go through a DatagramPort: a UDP socket (UdpDatagrams), or a test's fake that answers on the printer's
 // virtual time.
@@ -27,6 +27,9 @@
 #include <fmt/format.h>
 #include <memory>
 #include <optional>
+#include <slook/slook.hpp>
+#include <slook/slook_types.hpp>
+#include <slook/std_lookup.hpp>
 #include <span>
 #include <string>
 #include <string_view>
@@ -40,10 +43,10 @@ struct Datagram {
     std::size_t size{};
 };
 
-/// Where a question goes: an address (or the group) and a UDP port.
+/// Where a question goes, an address and a UDP port: slook's group unless named, which every probe on the link hears.
 struct AskAt {
-    std::string   address{};
-    std::uint16_t port{discovery::port};
+    std::string   address{slook::defaultGroup};
+    std::uint16_t port{slook::defaultPort};
 };
 
 /// Datagrams to probes and from them.
@@ -144,41 +147,67 @@ private:
 
 /// A probe that answered.
 struct FoundProbe {
-    std::string       address{};   // where its answer came from: where it is reached
-    discovery::Answer answer{};
+    std::string   address{};   // where its answer came from: where it is reached
+    std::string   name{};
+    std::uint16_t controlPort{};
+    /// What it says of itself; nullopt: in a form this program does not know (another version of ProbeInfo).
+    std::optional<discovery::ProbeInfo> info{};
 
     /// Built from another text of Wire.hpp than this program: it does not talk to it before its firmware is updated.
-    [[nodiscard]] bool otherSchema() const { return answer.schemaHash != schemaHash; }
+    [[nodiscard]] bool otherSchema() const { return !info || info->schemaHash != schemaHash; }
+
+    /// Its serial number as its messages show it; empty: not known.
+    [[nodiscard]] std::string serialText() const {
+        return info ? fmt::format("{:08X}", info->serial) : std::string{};
+    }
+
+    /// The same probe: by the serial number, by the address where one of them does not tell it.
+    [[nodiscard]] bool sameAs(FoundProbe const& other) const {
+        return info && other.info ? info->serial == other.info->serial
+                                  : address == other.address && controlPort == other.controlPort;
+    }
 };
 
 /// The question to every place in `askAt`, then the answers that come within `wait`, in the order they came, each probe
-/// (serial number) once. A caller that looks for one probe waits as long: no name is known to name one probe alone
-/// before every answer is in - a probe's name is the host name stored in its settings, which two probes may share,
-/// and one probe's name may be another's serial number.
+/// once. A caller that looks for one probe waits as long: no name is known to name one probe alone before every answer
+/// is in - a probe's name is the host name stored in its settings, which two probes may share, and one probe's name may
+/// be another's serial number.
 inline std::vector<FoundProbe> findProbes(DatagramPort&             port,
                                           std::span<AskAt const>    askAt,
-                                          std::chrono::milliseconds wait,
-                                          std::uint32_t             nonce) {
-    using Clock                 = uc_log::printer::Clock;
-    auto const              ask = discovery::question(nonce);
-    auto const              end = Clock::now() + wait;
+                                          std::chrono::milliseconds wait) {
+    using Clock    = uc_log::printer::Clock;
+    auto const end = Clock::now() + wait;
+
     std::vector<FoundProbe> found;
-    for(auto const& at : askAt) { port.send(at, ask); }
-    // one byte more than an answer has: a longer datagram does not parse
-    std::array<std::byte, discovery::answerMostBytes + 1> buffer{};
-    while(true) {
-        auto const datagram = port.receive(buffer, end);
-        if(!datagram) { break; }
-        auto const answer = discovery::parseAnswer(
-          std::span{buffer}.first(std::min(datagram->size, buffer.size())));
-        if(!answer || answer->nonce != nonce) { continue; }
-        if(std::ranges::any_of(
-             found,
-             [&](FoundProbe const& f) { return f.answer.serial == answer->serial; }))
-        {
-            continue;
+    std::string             from;   // the address of the datagram that is read
+    auto const              hear = [&](slook::StdService const& service, slook::Endpoint const&) {
+        FoundProbe const probe{.address     = from,
+                               .name        = service.name.substr(discovery::servicePrefix.size()),
+                               .controlPort = service.port,
+                               .info        = slook::readInfo<discovery::ProbeInfo>(service.info)};
+        if(std::ranges::none_of(found, [&](FoundProbe const& f) { return f.sameAs(probe); })) {
+            found.push_back(probe);
         }
-        found.push_back(FoundProbe{.address = datagram->from, .answer = *answer});
+    };
+
+    AskAt at;   // where the question goes: a name too, which slook's own Endpoint does not hold
+    slook::StdLookup lookup{
+      [&](std::optional<slook::Endpoint> const&, std::span<std::byte const> datagram) {
+          port.send(at, datagram);
+          return true;
+      }};
+    for(auto const& place : askAt) {
+        at = place;
+        lookup.findServices(discovery::everyProbe, hear);
+    }
+
+    // one byte more than slook's longest datagram: a longer one does not parse
+    std::array<std::byte, slook::maxDatagramBytes + 1> buffer{};
+    while(auto const datagram = port.receive(buffer, end)) {
+        from = datagram->from;
+        // this side has no service: nothing is answered, and the Endpoint is not looked at
+        lookup.messageCallback(slook::Endpoint{},
+                               std::span{buffer}.first(std::min(datagram->size, buffer.size())));
     }
     return found;
 }
@@ -188,14 +217,15 @@ inline std::vector<FoundProbe> findProbes(DatagramPort&             port,
 inline bool names(std::string_view  name,
                   FoundProbe const& probe) {
     if(name.empty()) { return false; }
-    if(name == probe.answer.name.view()) { return true; }
-    if(name == fmt::format("{}", probe.answer.serial)) { return true; }
+    if(name == probe.name) { return true; }
+    if(!probe.info) { return false; }
+    if(name == fmt::format("{}", probe.info->serial)) { return true; }
     auto hex = name;
     if(hex.starts_with("0x") || hex.starts_with("0X")) { hex = hex.substr(2); }
     std::uint32_t     value{};
     auto const* const last  = std::to_address(hex.end());
     auto const [end, error] = std::from_chars(std::to_address(hex.begin()), last, value, 16);
-    return hex.size() == 8 && error == std::errc{} && end == last && value == probe.answer.serial;
+    return hex.size() == 8 && error == std::errc{} && end == last && value == probe.info->serial;
 }
 
 /// The probe of `found` that `name` names - empty: the one in `found`. Else why there is none to take.
@@ -210,10 +240,10 @@ pick(std::vector<FoundProbe> const& found,
     auto const list = [&] {
         std::string out;
         for(auto const& f : found) {
-            out += fmt::format("{}{} ({:08X} at {})",
+            out += fmt::format("{}{} ({} at {})",
                                out.empty() ? "" : ", ",
-                               f.answer.name.view(),
-                               f.answer.serial,
+                               f.name,
+                               f.info ? f.serialText() : "serial number unknown",
                                f.address);
         }
         return out;
