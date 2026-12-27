@@ -2854,8 +2854,14 @@ namespace {
                 leave(taker);
             }
             Said said;
-            auto again = next(said);
-            if(since == Since::replaced) { again->resetTarget(); }
+            auto again = [&] {
+                if(since != Since::replaced) { return next(said); }
+                // asked for before the reader reaches the probe: a session begun first reads the boot that runs
+                std::scoped_lock<std::mutex> const lock{bench.probe.mutex};
+                auto                               reader = next(said);
+                reader->resetTarget();
+                return reader;
+            }();
             CHECK(logged(said, lines), "the lines of the boots before");
             if(none) { bench.log(1); }
             if(since == Since::lostLater) {

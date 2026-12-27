@@ -97,7 +97,7 @@ namespace Detail {
         };
         auto const each = [&](FlashUnit const& unit, auto&& take) {
             for(unsigned n = 0; n != Limit::unitSectors; ++n) {
-                if(((unit.present >> n) & 1U) != 0) {
+                if(((std::uint32_t{unit.present} >> n) & 1U) != 0) {
                     take(laid->at(unit.address + (n * begun.sector)));
                 }
             }

@@ -2611,7 +2611,7 @@ void flashExclusive() {
     auto const plan = [&](std::uint32_t address, std::uint16_t present) {
         W::FlashPlan request{.address = address, .present = present, .crcs = {}};
         for(unsigned n = 0; n != 16; ++n) {
-            if(((present >> n) & 1U) != 0) {
+            if(((std::uint32_t{present} >> n) & 1U) != 0) {
                 request.crcs.push_back(
                   uc_log::printer::crc32(std::span<std::byte const>{sector(0, sectorBytes).data}));
             }

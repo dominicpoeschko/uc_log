@@ -1497,7 +1497,7 @@ private:
             std::chrono::microseconds takes{};
             for(unsigned half = 0; half != 2; ++half) {
                 auto const sectorsOfHalf
-                  = static_cast<std::uint16_t>((unit.wanted >> (8 * half)) & 0xFFU);
+                  = static_cast<std::uint16_t>((std::uint32_t{unit.wanted} >> (8 * half)) & 0xFFU);
                 switch(unit.erase[half]) {
                 case FlashErase::none:    break;
                 case FlashErase::sectors: takes += eraseSectorTime * bits(sectorsOfHalf); break;
@@ -1520,10 +1520,10 @@ private:
                 auto& unit = f.units.at(call.unit);
                 for(unsigned n = 0; n != Limit::unitSectors; ++n) {
                     auto const kind = unit.erase[n / 8];
-                    bool const hit
-                      = kind == FlashErase::block || kind == FlashErase::half
-                     || (kind == FlashErase::sectors && ((unit.wanted >> n) & 1U) != 0);
-                    auto const at = call.unit + n * flashSector;
+                    bool const hit  = kind == FlashErase::block || kind == FlashErase::half
+                                   || (kind == FlashErase::sectors
+                                       && ((std::uint32_t{unit.wanted} >> n) & 1U) != 0);
+                    auto const at   = call.unit + n * flashSector;
                     if(hit && !refused(at, FlashStage::erase)) {
                         std::ranges::fill(flashSectorAt(at), std::byte{0xFF});
                     }
@@ -1534,7 +1534,8 @@ private:
                     for(unsigned half = 0; half != 2; ++half) {
                         if(unit.erase[half] == FlashErase::half) { ++f.erasedHalves; }
                         if(unit.erase[half] == FlashErase::sectors) {
-                            f.erasedSectors += bits((unit.wanted >> (8 * half)) & 0xFFU);
+                            f.erasedSectors
+                              += bits((std::uint32_t{unit.wanted} >> (8 * half)) & 0xFFU);
                         }
                     }
                 }
@@ -1631,7 +1632,7 @@ private:
         }
         Failure why{};
         for(unsigned n = 0; n != Limit::unitSectors; ++n) {
-            if(((request.present >> n) & 1U) != 0
+            if(((std::uint32_t{request.present} >> n) & 1U) != 0
                && refused(request.address + n * flashSector, FlashStage::plan, &why))
             {
                 return refuse(why);
@@ -1646,7 +1647,7 @@ private:
         for(unsigned n = 0; n != Limit::unitSectors; ++n) {
             auto const at     = request.address + n * flashSector;
             auto const sector = flashSectorAt(at);
-            if(((request.present >> n) & 1U) != 0) {
+            if(((std::uint32_t{request.present} >> n) & 1U) != 0) {
                 owned     = static_cast<std::uint16_t>(owned | (1U << n));
                 bool same = uc_log::printer::crc32(sector) == request.crcs[crc++];
                 if(!same && flashCrcCollides == at) { same = true; }
@@ -1737,7 +1738,7 @@ private:
         auto const at   = unitOf(request.address);
         auto const unit = f.units.find(at);
         auto const n    = (request.address - at) / flashSector;
-        if(unit == f.units.end() || ((unit->second.wanted >> n) & 1U) == 0) {
+        if(unit == f.units.end() || ((std::uint32_t{unit->second.wanted} >> n) & 1U) == 0) {
             return refuse(Failure::badRequest);
         }
         // a unit's stage is taken before its sector is written into it, and kept when the sector arrives corrupt (as
@@ -1793,7 +1794,7 @@ private:
         std::vector<std::byte> bytes;
         bool                   refusedHere{};
         for(unsigned n = 0; n != Limit::unitSectors; ++n) {
-            if(((request.present >> n) & 1U) == 0) { continue; }
+            if(((std::uint32_t{request.present} >> n) & 1U) == 0) { continue; }
             auto const at     = request.address + n * flashSector;
             auto const sector = flashSectorAt(at);
             bytes.insert(bytes.end(), sector.begin(), sector.end());

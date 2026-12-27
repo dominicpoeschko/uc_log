@@ -385,7 +385,7 @@ private:
                                       std::uint16_t    present) const {
         W::FlashPlan request{.address = unit.address, .present = present, .crcs = {}};
         for(unsigned n = 0; n != Limit::unitSectors; ++n) {
-            if(((present >> n) & 1U) != 0) {
+            if(((std::uint32_t{present} >> n) & 1U) != 0) {
                 request.crcs.push_back(
                   uc_log::printer::crc32(sector(unit.address + n * begun_.sector)));
             }
@@ -407,7 +407,9 @@ private:
     void sendUnit(FlashUnit const& unit,
                   std::uint16_t    wanted) {
         for(unsigned n = 0; n != Limit::unitSectors; ++n) {
-            if(((wanted >> n) & 1U) != 0) { sendData(unit.address + n * begun_.sector, false); }
+            if(((std::uint32_t{wanted} >> n) & 1U) != 0) {
+                sendData(unit.address + n * begun_.sector, false);
+            }
         }
     }
 
@@ -532,7 +534,7 @@ private:
                                   std::uint16_t    present) const {
         std::vector<std::byte> bytes;
         for(unsigned n = 0; n != Limit::unitSectors; ++n) {
-            if(((present >> n) & 1U) != 0) {
+            if(((std::uint32_t{present} >> n) & 1U) != 0) {
                 auto const s = sector(unit.address + n * begun_.sector);
                 bytes.insert(bytes.end(), s.begin(), s.end());
             }
