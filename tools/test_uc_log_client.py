@@ -78,6 +78,12 @@ BUILT = {
     "unit_degrees": kb.req_unit("°C"),
     "unit_volt": kb.req_unit("mV"),
     "unit_not_read": kb.req_unit("half-cycles"),
+    "sample": kb.req_sample(20),
+    "sample_top": kb.req_sample(20, [0], top=2),
+    "sample_two_cores": kb.req_sample(50, [1, 0]),
+    "sample_no_time": kb.req_sample(0),
+    "sample_too_long": kb.req_sample(kb.SAMPLE_MAX_MS + 1),
+    "sample_no_such_core": kb.req_sample(20, [8]),
 }
 
 RECORDS_BUILT = {
@@ -256,6 +262,21 @@ class Fixtures(unittest.TestCase):
             status["firmware"]), "firmware match build 1234abcd")
         self.assertTrue(kb.status_text(status).startswith(
             "running, firmware match build 1234abcd"))
+        self.assertEqual(kb.probe_text(status), "Kvasir probe 0BADF00D on USB, its firmware 2.1.0-0a1b2c3d, "
+                         "SWCLK 50000 kHz")
+        self.assertTrue(kb.status_text(status).endswith(
+            "status error(s); " + kb.probe_text(status)))
+        # a J-Link tells its serial number alone; before the first connection there is nothing to say
+        jlink = {k: v for k, v in status.items() if k not in (
+            "probe_way", "probe_build", "swclk_khz")}
+        jlink.update(backend="jlink", probe_serial=123)
+        self.assertEqual(kb.probe_text(jlink), "J-Link 123")
+        jlink.update(probe_serial=0)
+        self.assertTrue(kb.status_text(jlink).endswith("status error(s)"))
+        # an answer without one of its keys is a wrong answer, said as one: no KeyError out of a list of printers
+        for key in ("backend", "probe_serial", "sessions"):
+            with self.subTest(key), self.assertRaisesRegex(kb.ControlError, f"'{key}'"):
+                kb.status_text({k: v for k, v in status.items() if k != key})
         self.assertEqual([kb.message_line(m) for m in TRANSCRIPT["messages_2"]["answer"]["messages"]],
                          ["2025-09-21T10:00:01.000Z [error] RTT buffer 0 overflow",
                           "2025-09-21T10:00:02.000Z [tool] control socket up"])
@@ -265,6 +286,17 @@ class Fixtures(unittest.TestCase):
         wait = TRANSCRIPT["wait_timeout"]["answer"]
         self.assertEqual((wait["hit"], wait["first"],
                          wait["last"]), (False, 0x03020100, 0x03020100))
+        sample = TRANSCRIPT["sample"]["answer"]
+        core, = sample["cores"]
+        self.assertEqual((sample["lasted_us"], core["core"], core["samples"], core["none"], core["uncounted"],
+                          core["counted"], core["failed"], core["addresses"]), (20000, 0, 1100, 100, 0, 1000, 0, 4))
+        self.assertEqual([(c["pc"], c["count"]) for c in core["counts"]],
+                         [(0x10000200, 500), (0x10000100, 300), (0x10000300, 100), (0x10000400, 100)])
+        top, = TRANSCRIPT["sample_top"]["answer"]["cores"]
+        self.assertEqual(
+            (len(top["counts"]), top["addresses"], top["counted"]), (2, 4, 1000))
+        self.assertEqual(
+            [c["core"] for c in TRANSCRIPT["sample_two_cores"]["answer"]["cores"]], [0, 1])
 
     def test_unit_answers(self):
         """What the printer reads from a unit text: the unit shown, its factor and decimals, the base units two

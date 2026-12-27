@@ -19,8 +19,9 @@ TabBar::TabBar() {
 
 void TabBar::show(Tab         open,
                   std::size_t width) {
-    // what fits: icon and name; the names (the open tab keeps its icon); the icons (the open tab keeps its name)
-    enum class Fit : std::uint8_t { full, names, icons };
+    // what fits: icon and name; the names (the open tab keeps its icon); the icons (the open tab keeps its name); the
+    // icons without the blank around them (80 cells hold every tab so)
+    enum class Fit : std::uint8_t { full, names, icons, tight };
     auto const chips = [&](Fit fit) {
         std::vector<Chip> out;
         out.reserve(tabTable.size());
@@ -31,13 +32,16 @@ void TabBar::show(Tab         open,
                 text = fmt::format(" {} {} ", t.icon, t.name);
             } else if(fit == Fit::names) {
                 text = fmt::format(" {} ", t.name);
-            } else {
+            } else if(fit == Fit::icons) {
                 text = fmt::format(" {} ", t.icon);
+            } else {
+                text = fmt::format(" {}", t.icon);
             }
-            out.push_back(
-              {on ? "on" : "",
-               t.key == 0 ? std::string{" "} : fmt::format(" {}", static_cast<char>(t.key)),
-               std::move(text)});
+            auto const blank = fit == Fit::tight && !on ? "" : " ";
+            out.push_back({on ? "on" : "",
+                           t.key == 0 ? std::string{blank}
+                                      : fmt::format("{}{}", blank, static_cast<char>(t.key)),
+                           std::move(text)});
         }
         return out;
     };
@@ -51,6 +55,7 @@ void TabBar::show(Tab         open,
     auto next = chips(Fit::full);
     if(cells(next) > width) { next = chips(Fit::names); }
     if(cells(next) > width) { next = chips(Fit::icons); }
+    if(cells(next) > width) { next = chips(Fit::tight); }
     if(next != tabs) { tabs = std::move(next); }
 }
 

@@ -7,6 +7,7 @@
 #include "uc_log/detail/Lifetimebound.hpp"
 #include "uc_log/detail/RttEpoch.hpp"
 #include "uc_log/printer/AnnouncedReset.hpp"
+#include "uc_log/printer/BackendNotes.hpp"
 #include "uc_log/printer/BootRows.hpp"
 #include "uc_log/printer/Catalog.hpp"
 #include "uc_log/printer/ControlEvents.hpp"
@@ -15,25 +16,29 @@
 #include "uc_log/printer/FirmwareCheck.hpp"
 #include "uc_log/printer/HexImage.hpp"
 #include "uc_log/printer/HexToken.hpp"
-#include "uc_log/printer/JLinkRttReader.hpp"
+#include "uc_log/printer/KeptBuild.hpp"
 #include "uc_log/printer/Le32.hpp"
+#include "uc_log/printer/LogDirLock.hpp"
 #include "uc_log/printer/LogEntry.hpp"
 #include "uc_log/printer/LogFiles.hpp"
 #include "uc_log/printer/LogFormat.hpp"
 #include "uc_log/printer/LossLedgerWatch.hpp"
 #include "uc_log/printer/MapFacts.hpp"
+#include "uc_log/printer/MapImage.hpp"
 #include "uc_log/printer/MessageLog.hpp"
 #include "uc_log/printer/Options.hpp"
 #include "uc_log/printer/PrinterModel.hpp"
-#include "uc_log/printer/RamImage.hpp"
+#include "uc_log/printer/Readers.hpp"
 #include "uc_log/printer/RowFile.hpp"
 #include "uc_log/printer/RttBlockInfo.hpp"
 #include "uc_log/printer/RttChannelMap.hpp"
+#include "uc_log/printer/RunningImage.hpp"
 #include "uc_log/printer/SeggerTerms.hpp"
 #include "uc_log/printer/SocketSession.hpp"
 #include "uc_log/printer/StopSignals.hpp"
 #include "uc_log/printer/TargetLoss.hpp"
 #include "uc_log/printer/TimeDelayedQueue.hpp"
+#include "uc_log/printer/WrittenLog.hpp"
 #include "uc_log/printer/metric_utils.hpp"
 #include "uc_log/printer/rtx/Gui.hpp"
 
@@ -140,7 +145,7 @@ std::function<void()> termsAcceptor(uc_log::printer::MessageLog& messages UC_LOG
 }
 
 uc_log::printer::ControlTarget
-controlTarget(JLinkRttReader&                                         rttReader,
+controlTarget(uc_log::printer::ReaderPort&                            rttReader,
               std::function<uc_log::printer::control::StatusAnswer()> status,
               uc_log::printer::MessageLog&                            messages,
               uc_log::printer::MapFacts&                              mapFacts,
@@ -150,7 +155,7 @@ controlTarget(JLinkRttReader&                                         rttReader,
       .status = std::move(status),
       .reset =
         [&rttReader](std::function<bool()> const& cancelled) {
-            return rttReader.resetAndWait(std::chrono::seconds{20}, cancelled);
+            return rttReader.resetAndWait(std::chrono::seconds{20}, cancelled, false);
         },
       .resetLine =
         [&rttReader](std::function<bool()> const& cancelled) {
@@ -202,10 +207,20 @@ int main(int    argc,
     uc_log::printer::StopSignals stopSignals;
     auto const                   opts = uc_log::printer::parseOptions(argc, argv);
     if(!opts) { return 1; }
-    auto const& o         = *opts;
-    auto const  startedUs = std::chrono::duration_cast<std::chrono::microseconds>(
-                              std::chrono::system_clock::now().time_since_epoch())
-                              .count();
+    if(auto const why = uc_log::printer::backendMissing(*opts, JLink::builtIn); !why.empty()) {
+        fmt::print(stderr, "Error: {}\n", why);
+        return 1;
+    }
+    auto const& o = *opts;
+    // before anything of the target or its directory is touched
+    auto const logDirLock = uc_log::printer::LogDirLock::take(o.logDir);
+    if(!logDirLock) {
+        fmt::print(stderr, "uc_log_printer: {}\n", logDirLock.error());
+        return 1;
+    }
+    auto const startedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
 
     uc_log::printer::PrinterModel model{o.bindAddressString, o.controlPort, o.duplexBasePort};
     auto&                         messages = model.messages();
@@ -216,7 +231,9 @@ int main(int    argc,
         gui = std::make_unique<uc_log::printer::rtx::Gui>(
           model,
           uc_log::printer::rtx::WindowOptions{.frameInterval = o.uiFrameInterval,
-                                              .stats         = o.uiStats});
+                                              .stats         = o.uiStats,
+                                              .probeBackend
+                                              = o.backend == uc_log::printer::Backend::probe});
     }
     if(auto const table = loadLogFilter(messages, o.logFilterFile); table && gui) {
         gui->setCompiledFilter(*table);
@@ -358,24 +375,51 @@ int main(int    argc,
             }
         };
 
+    // the files of the build the target runs, where the tree holds another one by now
+    uc_log::printer::KeptBuild keptBuild{
+      {.hex = o.hexFile, .catalog = o.stringConstantsFile, .ramImage = o.ramImage},
+      mapFacts,
+      firmwareCheck,
+      sayFirmwareCheck
+    };
+
     uc_log::printer::ReaderOptions readerOptions{.preResetCommands = o.preResetCommands,
                                                  .stall            = o.stallSignature,
                                                  .park             = o.parkSignature,
                                                  .flashReady       = o.flashReady,
                                                  .flashWindow      = o.flashWindow,
-                                                 .beforeConnect    = termsAcceptor(messages)};
-    // --jlink_script_file: said once by its path, never by what it holds (it can carry a debug key)
-    if(!o.jlinkScriptFile.empty()) {
-        messages.tool(
-          fmt::format("the J-Link runs the script {} at every connect", o.jlinkScriptFile));
+                                                 .beforeConnect    = {}};
+    // SEGGER's terms are a J-Link's
+    if(o.backend == uc_log::printer::Backend::jlink) {
+        readerOptions.beforeConnect = termsAcceptor(messages);
     }
-    // --rtt_via_dll: the max-throughput mode, with its known weaknesses (a session end drops the DLL's unread bytes
-    // unannounced; an unannounced reset can replay); see --help
-    if(o.rttViaDll) {
-        readerOptions.directRtt = false;
+    // a probe that reads RTT itself is told what the printer received, and the place of the log file in its stream is
+    // kept beside it with a journal of what came behind: a printer started here after one that was killed writes what
+    // that one had not, and goes on from there (uc_log/probe/PlaceKeeper.hpp). The
+    // log file's rows are written in the merge's fences (afterWritten below), each one behind the last of the lines in
+    // front of it (TimeDelayedQueue rule 5), and the place is kept behind that write in the directory it went to: the
+    // file holds every row the place covers
+    if(o.backend == uc_log::printer::Backend::probe && !o.rttViaPrinter) {
+        readerOptions.placeFile = std::filesystem::path{o.logDir} / "probe_place";
+        logFiles.flushOnlyWhenAsked();
+    }
+    // --jlink_script_file, --debug_key_file, --rtt_via_dll: each said once, for the backend in use
+    for(auto const& note : uc_log::printer::backendOptionNotes(o)) { messages.tool(note); }
+    if(o.rttViaDll) { readerOptions.directRtt = false; }
+    // --rtt_via_printer: on a Kvasir debug probe, the printer's own reading instead of the probe's
+    if(o.rttViaPrinter) {
+        readerOptions.rttViaPrinter = true;
+        if(o.backend == uc_log::printer::Backend::probe) {
+            messages.tool(
+              "--rtt_via_printer: RTT read by the printer through the probe, access "
+              "by access (the probe's own reader is not used)");
+        }
+    }
+    if(o.leaveStuck) {
+        readerOptions.leaveStuck = true;
         messages.tool(
-          "--rtt_via_dll: RTT through the J-Link DLL (max throughput; a stop or reset can "
-          "drop or repeat lines without a message)");
+          "--leave_stuck: a target that is stuck, silent or locked up is not reset, by this "
+          "printer or by a Kvasir probe");
     }
     // --stall_first_step 2|3: a test switch, see --help
     if(o.stallFirstStep != 1) {
@@ -410,7 +454,24 @@ int main(int    argc,
         [&queue](std::uint32_t unread, std::uint32_t from, std::uint32_t to) {
             queue.append(uc_log::printer::unreadBootsRow(unread, from, to));
         },
-      .bootCountRestart = [&queue]() { queue.append(uc_log::printer::bootCountRestartRow()); }};
+      .bootCountRestart
+      = [&queue](std::string_view why) { queue.append(uc_log::printer::bootCountRestartRow(why)); },
+      // behind the merge of the channels, and the log file's rows written
+      .afterWritten =
+        [&queue, &logFiles](
+          std::function<void(std::optional<uc_log::printer::WrittenLog> const&)> written) {
+            queue.fence(
+              [&logFiles, then = std::move(written)](uc_log::printer::LineCounts const& ahead) {
+                  auto log = logFiles.flush();
+                  if(log) { log->ahead = ahead; }
+                  then(log);
+              });
+        },
+      .writeAll =
+        [&queue, &logFiles] {
+            queue.flush();
+            return logFiles.flush();
+        }};
 
     uc_log::printer::ImageSource image{
       .block =
@@ -419,15 +480,25 @@ int main(int    argc,
             if(!result.has_value()) { messages.fatal(result.error()); }
             return result.value_or(uc_log::printer::RttBlockInfo{});
         },
-      .hexFile = [&o]() { return o.hexFile; },
+      .hexFile = {},   // answerFromKept
       .catalog =
-        [&o, &messages, &catalog]() {
-            auto loaded = uc_log::printer::loadCatalog(o.stringConstantsFile);
+        [&keptBuild, &messages, &catalog]() {
+            auto const loaded = keptBuild.catalog();
             if(!loaded) { messages.fatal(loaded.error()); }
-            catalog = loaded ? std::make_shared<uc_log::printer::Catalog const>(std::move(*loaded))
-                             : std::make_shared<uc_log::printer::Catalog const>();
+            catalog = loaded ? *loaded : std::make_shared<uc_log::printer::Catalog const>();
             return catalog->strings;
         },
+      .catalogText = [&catalog] { return catalog ? catalog->text : std::string{}; },
+      .catalogAt   = [&messages, &catalog](std::filesystem::path const& file)
+        -> std::optional<std::unordered_map<std::uint16_t, std::string>> {
+          auto loaded = uc_log::printer::loadCatalog(file);
+          if(!loaded) {
+              messages.error(loaded.error());
+              return std::nullopt;
+          }
+          catalog = std::make_shared<uc_log::printer::Catalog const>(std::move(*loaded));
+          return catalog->strings;
+      },
       // the image's own word on its frames (the session's catalog, loaded just before)
       .frameCheck =
         [&catalog, &messages] {
@@ -440,38 +511,19 @@ int main(int    argc,
             }
             return check;
         },
-      // a firmware that announces its own resets (Kvasir_SDK Runtime/AnnouncedReset.hpp) has the block in its map
-      .announcedReset = [&mapFacts]() { return mapFacts.get()->announce; },
-      // the image's RTT epoch (detail/RttEpoch.hpp): fences the printer's ring accesses against a re-init
-      .rttEpoch = [&mapFacts]() { return mapFacts.get()->epoch; },
-      // the image's count of boots that logged (BootLog.hpp): the boots nobody read are counted by it, exactly
-      .loggedBoots = [&mapFacts]() { return mapFacts.get()->loggedBoots; },
-      .ramImage    = {},
-      // decode only with the strings of the image the target runs (FirmwareCheck::gate)
-      .decodeGate =
-        [&](uc_log::printer::DirectMemoryRead const& read) {
-            return firmwareCheck.gate(o.hexFile,
-                                      o.ramImage,
-                                      read,
-                                      sayFirmwareCheck,
-                                      mapFacts.get()->buildId);
-        },
-      .onSessionStart =
-        [&](uc_log::printer::DirectMemoryRead const& read) {
-            // the last session's lines out before this one's: after a reset the target's times start again at 0 and
-            // would sort in front of the old boot's last lines in the merge
-            queue.flush();
-            firmwareCheck.check(o.hexFile,
-                                o.ramImage,
-                                read,
-                                sayFirmwareCheck,
-                                mapFacts.get()->buildId);
-        }};
+    };
+    uc_log::printer::answerFromMap(image, mapFacts);
+    // what depends on the build the target runs: its files are the ones the log is decoded with
+    uc_log::printer::answerFromKept(image, keptBuild);
+    image.onSessionStart = [&queue, check = std::move(image.onSessionStart)](
+                             uc_log::printer::DirectMemoryRead const& read,
+                             uc_log::printer::LeaveCheck const&       leave) {
+        // the last session's lines out before this one's: after a reset the target's times start again at 0 and would
+        // sort in front of the old boot's last lines in the merge
+        queue.flush();
+        check(read, leave);
+    };
     if(o.ramImage) {
-        // asked before each flash and reset: a rebuild may have moved the table
-        image.ramImage = [&o, &mapFacts]() {
-            return uc_log::printer::ramImageStart(*mapFacts.get()->map, o.hexFile);
-        };
         messages.tool(fmt::format(
           "RAM image: flash and reset load {} and start it at its vector table, no reset "
           "after the download",
@@ -493,33 +545,48 @@ int main(int    argc,
       = [&duplexHub](std::size_t ordinal,
                      std::size_t n) { duplexHub.consumeFromClient(ordinal, n); }};
 
-    JLinkRttReader rttReader{
-      uc_log::printer::ReaderConnection{.host       = o.host,
-                                        .device     = o.device,
-                                        .speed      = o.speed,
-                                        .probe      = o.probe,
-                                        .scriptFile = o.jlinkScriptFile},
+    auto const reader = uc_log::printer::makeReader(
+      o.backend,
+      uc_log::printer::ReaderConnection{.host         = o.host,
+                                        .device       = o.device,
+                                        .speed        = o.speed,
+                                        .probe        = o.probe,
+                                        .scriptFile   = o.jlinkScriptFile,
+                                        .debugKeyFile = o.debugKeyFile,
+                                        .kvasirOnUsb  = o.kvasirOnUsb},
       std::move(readerSink),
       std::move(image),
       std::move(readerOptions),
-      std::move(duplexBridge)
-    };
+      std::move(duplexBridge));
+    uc_log::printer::ReaderPort& rttReader = *reader;
 
+    uc_log::printer::HexBuildId            hexBuildId{o.hexFile};
     uc_log::printer::LossLedgerWatch const ledgerWatch{
       mapFacts,
       rttReader,
       targetLoss,
       targetLossMutex,
       messages,
-      [&model](bool counted) { model.targetLossCounted(counted); }};
+      [&model](bool counted) { model.targetLossCounted(counted); },
+      hexBuildId,
+      [&firmwareCheck] {
+          return firmwareCheck.get().state == uc_log::printer::control::FirmwareState::different;
+      }};
 
     // cleared again before the reader goes: its requests run on the reader
     if(controlServer) {
         controlServer->setTarget(controlTarget(
           rttReader,
-          [&rttReader, &firmwareCheck, &messages, &controlServer, &targetLostTotal, startedUs] {
+          [&rttReader,
+           &firmwareCheck,
+           &messages,
+           &controlServer,
+           &targetLostTotal,
+           startedUs,
+           backend = o.backend] {
+              auto probe = rttReader.probeInUse().value_or(uc_log::printer::ProbeInUse{});
               return uc_log::printer::control::StatusAnswer{
-                .running     = rttReader.getStatus().isRunning != 0,
+                .running     = rttReader.linkStatus().isRunning != 0,
                 .halted      = rttReader.isHalted(),
                 .flashing    = rttReader.isFlashing(),
                 .sessions    = static_cast<std::uint32_t>(rttReader.sessionCount()),
@@ -530,7 +597,12 @@ int main(int    argc,
                 .ramImage    = rttReader.isRamImage(),
                 .targetLost  = targetLostTotal.load(),
                 .rttBytes    = rttReader.rttBytes(),
-                .probeSerial = rttReader.probeSerial()};
+                .backend     = backend,
+                .probeSerial = probe.serial,
+                .probeWay    = probe.way,
+                .probeBuild
+                = probe.build.empty() ? std::nullopt : std::optional{std::move(probe.build)},
+                .swclk = probe.swclk};
           },
           messages,
           mapFacts,
@@ -553,7 +625,8 @@ int main(int    argc,
             if(signal) { sayStop(*signal); }
             return signal.has_value();
         });
-        auto const result = gui->run(rttReader, o.buildCommand, o.host, o.probe);
+        auto const result
+          = gui->run(rttReader, o.buildCommand, uc_log::printer::firstConnection(o));
         armExitDeadline();
         return result;
     }

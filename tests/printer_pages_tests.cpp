@@ -1,7 +1,7 @@
 // The front-end-neutral pages of the printer and the inspector (PrinterPages.hpp, InspectorPages.hpp,
 // InspectorText.hpp): their rows, what a button on them does, a body appended to another, the gauge, a watched value,
-// a long name shortened, the health records, a trace ring's table, the watches, the profile. No window, no clock: the
-// times are given.
+// a long name shortened, the health records, a trace ring's table, the watches. No window, no clock: the times are
+// given. The profile page: profile_page_tests.
 #include "support/Check.hpp"
 #include "support/CheckFmt.hpp"
 #include "uc_log/printer/InspectorPages.hpp"
@@ -58,6 +58,7 @@ std::optional<WindowAction> actionOf(Page const&      p,
 
 PrinterFacts facts() {
     PrinterFacts f;
+    f.tool                    = "J-Link";
     f.model.controlSocketPath = "/run/a/control.sock";
     f.model.controlEnabled    = true;
     f.model.controlStatus     = SocketPortStatus::active;
@@ -130,11 +131,93 @@ void debuggerRows() {
             && std::holds_alternative<target_op::Halt>(std::get<action::Core>(*halt).op),
           "halt: a core op");
     f.halted = true;
-    c.usb    = false;
+    c.by     = ConnectBy::address;
     c.host   = "192.0.2.7";
     b        = debuggerForm(f, c);
     CHECK(has(b, "⏸ halted") && has(b, "the J-Link at 192.0.2.7") && !has(b, "J-Link 123"),
           "halted; over IP the host instead of the probes");
+
+    // --backend probe: the Kvasir probes a search found and those on USB, each under its way; no J-Link
+    TargetPort::Probe kvasir;
+    kvasir.serialNumber = 0x5100'0001;
+    kvasir.product      = "Kvasir probe at 192.0.2.21";
+    kvasir.nickName     = "probe-51000001";
+    kvasir.kvasir       = true;
+    f.probes.push_back(kvasir);
+    TargetPort::Probe plugged;
+    plugged.serialNumber = 0x0BAD'F00D;
+    plugged.product      = "Kvasir probe";
+    plugged.onUsb        = true;
+    plugged.kvasir       = true;
+    f.probes.push_back(plugged);
+    DebuggerChoice k;
+    k.kvasir = true;
+    k.by     = ConnectBy::search;
+    b        = debuggerForm(f, k);
+    CHECK(has(b, "◉ search") && has(b, "○ USB") && has(b, "○ IP")
+            && has(b, "the only Kvasir probe that answers a search")
+            && has(b, "◉ any: the only Kvasir probe that answers")
+            && has(b, "○ Kvasir probe at 192.0.2.21 51000001 \"probe-51000001\"")
+            && !has(b, "J-Link") && !has(b, "0BADF00D") && !has(b, "by serial number"),
+          "a search: the probes it found, no J-Link, none on USB");
+    auto const usb = actionOf(b, "USB");
+    CHECK(usb && std::get_if<action::ChooseWay>(&*usb) != nullptr
+            && std::get<action::ChooseWay>(*usb).by == ConnectBy::usb,
+          "USB: a way of its own");
+    k.probe = "probe-51000001";
+    b       = debuggerForm(f, k);
+    CHECK(has(b, "the Kvasir probe \"probe-51000001\" a search finds")
+            && has(b, "◉ Kvasir probe at 192.0.2.21"),
+          "the one named: chosen by its name");
+    k.choose(ConnectBy::usb);
+    b = debuggerForm(f, k);
+    CHECK(k.probe.empty() && has(b, "◉ USB") && has(b, "○ search")
+            && has(b, "the only Kvasir probe on USB")
+            && has(b, "◉ any: the only Kvasir probe on USB")
+            && has(b, "○ USB Kvasir probe 0BADF00D") && !has(b, "at 192.0.2.21"),
+          "on USB: the probes there; the name a search knew is none of theirs");
+    k.probe = "0badf00d";
+    b       = debuggerForm(f, k);
+    CHECK(has(b, "the Kvasir probe 0BADF00D on USB") && has(b, "◉ USB Kvasir probe 0BADF00D")
+            && has(b, "○ any"),
+          "the one named by its serial number");
+    k.choose(ConnectBy::search);
+    CHECK(k.probe == "0badf00d", "a serial number names the same probe in a search");
+    k.by   = ConnectBy::address;
+    k.host = "192.0.2.21";
+    b      = debuggerForm(f, k);
+    CHECK(has(b, "the Kvasir probe at 192.0.2.21") && !has(b, "J-Link"), "at an address");
+    c.by = ConnectBy::usb;
+    c.host.clear();
+    b = debuggerForm(f, c);
+    CHECK(has(b, "J-Link 123") && !has(b, "Kvasir probe at"),
+          "the J-Link backend: no Kvasir probe");
+}
+
+// the Link box says which probe the printer is on, as far as the transport told it
+void probeInUseRow() {
+    auto           f = facts();
+    DebuggerChoice c;
+    CHECK(!has(debuggerForm(f, c), "SWCLK") && !has(debuggerForm(f, c), "serial"),
+          "before the first connection: nothing said of a probe");
+    f.probe  = ProbeInUse{.serial = 0x0BAD'F00D,
+                          .way    = ProbeWay::usb,
+                          .build  = "2.1.0-0a1b2c3d",
+                          .swclk  = Kilohertz{25'000}};
+    c.kvasir = true;
+    CHECK(has(debuggerForm(f, c),
+              "Kvasir probe 0BADF00D on USB · build 2.1.0-0a1b2c3d · SWCLK 25000 kHz"),
+          "a Kvasir probe on USB: its serial number, its firmware, its clock");
+    f.probe->way = ProbeWay::network;
+    f.probe->swclk.reset();
+    CHECK(has(debuggerForm(f, c), "Kvasir probe 0BADF00D on the network · build 2.1.0-0a1b2c3d")
+            && !has(debuggerForm(f, c), "SWCLK"),
+          "on the network; a clock nobody told is left out");
+    f.probe  = ProbeInUse{.serial = 123};
+    c.kvasir = false;
+    CHECK(has(debuggerForm(f, c), "J-Link 123") && !has(debuggerForm(f, c), "build")
+            && !has(debuggerForm(f, c), "J-Link 123 on"),
+          "a J-Link: its serial number, and nothing it does not tell");
 }
 
 void statisticsRows() {
@@ -273,23 +356,6 @@ void watchRows() {
           "the watch: its value, its changes");
 }
 
-void profileRows() {
-    Inspection s;
-    s.profiling      = true;
-    s.profileSamples = 200;
-    s.profileSeconds = 2.0;
-    s.profile        = {
-      {.name = "loop", .samples = 150},
-      { .name = "isr",  .samples = 50}
-    };
-    auto const b = profileForm(s, 10);
-    CHECK(has(b, "● sampling, 200 samples over 2.0 s (100/s)") && has(b, "75.0 %")
-            && has(b, "loop"),
-          "sampling: the samples, a function's share");
-    auto const stop = actionOf(b, "Stop");
-    CHECK(stop && std::holds_alternative<action::Profile>(*stop), "stop while it runs");
-}
-
 }   // namespace
 
 int main(int    argc,
@@ -299,12 +365,12 @@ int main(int    argc,
                              {
                                {      "settingsRows",       settingsRows},
                                {      "debuggerRows",       debuggerRows},
+                               {     "probeInUseRow",      probeInUseRow},
                                {    "statisticsRows",     statisticsRows},
                                {"appendKeepsActions", appendKeepsActions},
                                {    "gaugeValueName",     gaugeValueName},
                                {        "healthRows",         healthRows},
                                {         "traceRows",          traceRows},
                                {         "watchRows",          watchRows},
-                               {       "profileRows",        profileRows},
     });
 }

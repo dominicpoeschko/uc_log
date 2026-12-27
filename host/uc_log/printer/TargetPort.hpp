@@ -1,19 +1,22 @@
 #pragma once
 
 // The printer's one door to the target, as the window, the control socket and the inspector see it. The reader
-// (BasicJLinkRttReader) implements it; every request that touches the core or memory goes through `accessTarget`,
+// (BasicRttReader) implements it; every request that touches the core or memory goes through `accessTarget`,
 // the reader thread's TargetOp queue (printer/TargetOp.hpp: queued -> taken | abandoned). The phase-level requests
 // (flash, reset, J-Link reset, probe list) are flags the reader serves outside its sessions: a flash with no
 // session running must work, and nobody waits for them here.
 
+#include "uc_log/printer/ProbeInUse.hpp"
 #include "uc_log/printer/TargetOp.hpp"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace uc_log::printer {
@@ -42,11 +45,15 @@ public:
         std::string   product{};
         std::string   nickName{};
         bool          onUsb{};
+        bool kvasir{};   // a Kvasir debug probe a search on the network found; else a J-Link
     };
 
-    /// What the transport is told to open: `host` non-empty means J-Link over IP at that address, otherwise
-    /// `probe` names a J-Link by serial number or nickname (empty: the only one on USB).
+    /// What the transport is told to open. By address: the probe at `host`. On USB: the J-Link `probe` names by its
+    /// serial number or nickname, the Kvasir probe it names by its serial number in 8 hexadecimal digits - empty: the
+    /// only one there. By a search: the Kvasir probe `probe` names (its name or serial number; empty: the only one
+    /// that answers).
     struct ConnectionSettings {
+        ConnectBy   by{ConnectBy::usb};
         std::string host{};
         std::string probe{};
     };
@@ -60,6 +67,17 @@ public:
     /// until done or `timeout` (then the ops are withdrawn, never half run).
     virtual Result accessTarget(std::span<printer::TargetOp const> ops,
                                 std::chrono::milliseconds          timeout) = 0;
+
+    /// The transport waits for a value in the target by itself (target_op::Wait); false: a wait is the caller's
+    /// reads.
+    [[nodiscard]] virtual bool waitsByItself() const { return false; }
+
+    /// How the window and the messages name what the printer is connected through (the transport's own name:
+    /// "J-Link", "Kvasir probe").
+    [[nodiscard]] virtual std::string_view toolName() const = 0;
+
+    /// The probe of the last connection; nullopt before the first.
+    [[nodiscard]] virtual std::optional<ProbeInUse> probeInUse() const = 0;
 
     [[nodiscard]] virtual LinkStatus    linkStatus() const = 0;
     [[nodiscard]] virtual bool          isHalted() const   = 0;

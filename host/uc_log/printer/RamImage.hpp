@@ -4,6 +4,7 @@
 #include "uc_log/printer/HexImage.hpp"
 #include "uc_log/printer/Le32.hpp"
 #include "uc_log/printer/MapSymbols.hpp"
+#include "uc_log/printer/RunningImage.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -13,16 +14,11 @@
 #include <memory>
 #include <span>
 #include <string>
-#include <string_view>
 
 /// Where an image that lives in RAM (a Kvasir RAM_ONLY target) starts, for the printer's flash
 /// and reset of it: the vector table's address and its first two words, from the same build the
 /// printer downloads.
 namespace uc_log::printer {
-
-/// The linker symbol at the vector table's start (Kvasir_SDK linker/common_vectors_body.inc.ld);
-/// the SDK's J-Link script takes the table from it too (cmake/tools/ram_image_jlink.py).
-inline constexpr std::string_view vectorTableSymbol{"_LINKER_vectors_start_"};
 
 /// The symbol's address from the map: both linkers write it as an assignment (lld "<vma> <lma> <size> <align>
 /// _LINKER_vectors_start_ = .", GNU ld "0x<address> _LINKER_vectors_start_ = .").

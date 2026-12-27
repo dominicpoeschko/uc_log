@@ -27,6 +27,12 @@ public:
         std::size_t            slot{};   // which channel
         std::vector<std::byte> bytes{};
         bool                   haltedRecently{};
+        bool                   moreToCome{};   // RttSource::moreToCome of the channel's ring
+        bool                   behindHole{};   // RttSource::takeHole of it
+        bool                   ended{};        // the session's last read (RttChannel::drain)
+        /// Set: no bytes - called on the worker in the items' order instead of the decode (what has to wait for
+        /// everything pushed before it to be decoded)
+        std::function<void()> then{};
     };
 
     // `decode` returns whether the item gave a line; `maxQueuedBytes`: push() waits while more than that are queued -
@@ -93,7 +99,11 @@ private:
             bool               printed = false;
             std::exception_ptr error;
             try {
-                printed = decode_(item);
+                if(item.then) {
+                    item.then();
+                } else {
+                    printed = decode_(item);
+                }
             } catch(...) { error = std::current_exception(); }
             lock.lock();
             busy_ = false;

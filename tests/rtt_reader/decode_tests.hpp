@@ -5,6 +5,7 @@
 // shared pieces: support/FakeJLink.hpp.
 #include "support/Check.hpp"
 #include "support/FakeJLink.hpp"
+#include "support/PieceRecords.hpp"
 
 #include <array>
 
@@ -186,6 +187,33 @@ inline void scriptFileReachesEveryConnect() {
     CHECK(waitFor([&]() { return shared.constructions.load() >= built + 1; }, 5000ms),
           "reconnected");
     CHECK(script() == scriptPath, "a reconnect runs it again");
+}
+
+// What a J-Link's reader knows of its probe: the serial number, and the way to it as far as the connection asked for
+// one - by a name it may be on USB or on the network; no firmware, no clock.
+inline void probeOfTheConnection() {
+    using uc_log::printer::ConnectBy;
+    using uc_log::printer::ProbeWay;
+    Scenario        s;
+    ReaderUnderTest under{};
+    Reader&         reader = *under.reader;
+    auto const      way    = [&](std::optional<ProbeWay> asked) {
+        return waitFor(
+          [&] {
+              auto const now = reader.probeInUse();
+              return now && now->way == asked;
+          },
+          5000ms);
+    };
+    CHECK(way(ProbeWay::usb), "no host and no name: the J-Link on USB");
+    auto const first = reader.probeInUse();
+    CHECK(first && first->serial == FakeTransport::serialNumber() && first->build.empty()
+            && !first->swclk,
+          "its serial number, and nothing it does not tell");
+    reader.setConnection({.by = ConnectBy::address, .host = "192.0.2.7", .probe = {}});
+    CHECK(way(ProbeWay::network), "at an address: on the network");
+    reader.setConnection({.by = ConnectBy::usb, .host = {}, .probe = "bench"});
+    CHECK(way(std::nullopt), "by a name: the way not known");
 }
 
 inline void lostConnectionReconnects() {
@@ -553,6 +581,150 @@ inline void probeLostMidPass() {
     }
 }
 
+// A ring nobody read for a while, of an image whose records a full ring cuts (LossPolicy::Silent): the last ones in it are
+// torn, where the old backlog meets the new log. Said once as what it is; damage in front of it, and the same bytes from
+// an image that counts its losses (it writes no torn record), stay errors.
+inline void fullRingCutIsSaid() {
+    struct Seen {
+        std::size_t cuts;
+        std::size_t errors;
+        std::size_t whole;   // records whole in the ring, and those of them decoded
+        std::size_t decoded;
+    };
+
+    // `probeLost`: the connection breaks behind the backlog, in front of the next line
+    auto const run = [](bool cutsRecords, bool damaged, bool probeLost) {
+        Scenario  s;
+        auto&     shared = s.shared;
+        RamTarget target{shared, 0x100 + 1024, oneKiBRing};
+        // the record the drain meets half written: its first piece is refused, the rest fits behind the drain
+        auto const                 torn = uc_log::test::recordPieces(500);
+        std::vector<std::uint32_t> whole;
+        {
+            std::scoped_lock<std::mutex> const lock{shared.mutex};
+            shared.ramReadDelay = 0ms;
+            whole               = uc_log::test::cutAtFullRing(target.rtt, 1024, makeFrame(0)).whole;
+            CHECK(whole == std::vector<std::uint32_t>({0, 1, 2}),
+                  "full ring: the next record has its first piece in it, the others found no room");
+            CHECK(torn.size() > 1 && !target.rtt.produce(0, torn.front()),
+                  "full ring: not for the next one's first piece either");
+            if(damaged) { shared.ram[0x100 + 300] ^= std::byte{0x55}; }
+        }
+        Collected said;
+        auto      r = makeReader(
+          said,
+          {.block = []() { return uc_log::printer::RttBlockInfo{RamTarget::block, 1}; },
+           .image = {.cutsRecords = [cutsRecords] { return cutsRecords; }}});
+        auto const decoded = [&](std::vector<std::uint32_t> const& records) {
+            std::scoped_lock<std::mutex> const lock{said.mutex};
+            return static_cast<std::size_t>(std::ranges::count_if(records, [&](std::uint32_t n) {
+                return std::ranges::any_of(said.entries, [&](auto const& e) {
+                    return e.starts_with(uc_log::test::recordText(n));
+                });
+            }));
+        };
+        CHECK(waitFor([&]() { return decoded(whole) == whole.size(); }, 4000ms),
+              "full ring: the backlog read");
+        if(probeLost) {
+            Clock::sleep_for(500ms);   // (the cut head is stuck for its timeout meanwhile)
+            {
+                std::scoped_lock<std::mutex> const lock{shared.mutex};
+                shared.failReadFrom = RamTarget::block + 24;
+                shared.failReadTo   = shared.failReadFrom + 24;
+            }
+            CHECK(waitFor([&]() { return r->sessionCount() >= 2; }, 4000ms),
+                  "full ring: the probe is lost, and back");
+        }
+        std::vector<std::uint32_t> tail;
+        {
+            std::scoped_lock<std::mutex> const lock{shared.mutex};
+            for(auto const& piece : std::span{torn}.subspan(probeLost ? torn.size() : 1)) {
+                target.rtt.produce(0, piece);
+            }
+            tail = uc_log::test::writeInPieces(target.rtt, 501, 505);
+        }
+        CHECK(waitFor([&]() { return decoded(tail) == tail.size(); }, 4000ms),
+              "full ring: the log goes on");
+        Clock::sleep_for(500ms);
+        auto const decodedNow = decoded(whole);
+        r.reset();
+        std::scoped_lock<std::mutex> const lock{said.mutex};
+        return Seen{.cuts    = static_cast<std::size_t>(std::ranges::count_if(
+                      said.messages,
+                      [](auto const& m) { return m.contains("ring was full when this session"); })),
+                    .errors  = said.errors.size(),
+                    .whole   = whole.size(),
+                    .decoded = decodedNow};
+    };
+    auto const silent = run(true, false, false);
+    CHECKF(silent.cuts == 1 && silent.errors == 0 && silent.decoded == silent.whole,
+           "full ring: the cut is said once, as no error, every whole record read (%zu cuts, %zu "
+           "errors, %zu of %zu)",
+           silent.cuts,
+           silent.errors,
+           silent.decoded,
+           silent.whole);
+    auto const lost = run(true, false, true);
+    CHECKF(lost.cuts == 1 && lost.errors == 0 && lost.decoded == lost.whole,
+           "full ring: a session that ends by a lost probe says it too (%zu cuts, %zu errors)",
+           lost.cuts,
+           lost.errors);
+    auto const damaged = run(true, true, false);
+    CHECKF(damaged.cuts == 1 && damaged.errors != 0,
+           "full ring: damage in front of it stays an error (%zu cuts, %zu errors)",
+           damaged.cuts,
+           damaged.errors);
+    auto const counting = run(false, false, false);
+    CHECKF(counting.cuts == 0 && counting.errors != 0,
+           "full ring: of an image that counts its losses it is damage (%zu cuts, %zu errors)",
+           counting.cuts,
+           counting.errors);
+}
+
+// A ring that was full, whose unread bytes are skipped: a boot that died in its init, its epoch odd for good. What is read
+// begins behind the full ring's end, so no cut is expected anywhere in it: damage as far in as the ring is long is damage.
+inline void skippedRingExpectsNoCut() {
+    static constexpr std::uint32_t epochAt = FakeTransport::Shared::ramBase + 0xF0;
+    Scenario                       s;
+    auto&                          shared = s.shared;
+    RamTarget                      target{shared, 0x100 + 1024, oneKiBRing};
+    auto const                     frame = makeFrame(0);
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        shared.ramReadDelay = 0ms;
+        shared.putRam(epochAt, 21);
+        target.rtt.fillWith(0, frame);
+    }
+    Collected said;
+    auto      r
+      = makeReader(said,
+                   {
+                     .block = []() { return uc_log::printer::RttBlockInfo{RamTarget::block, 1}; },
+                     .catalogText = "hello direct",
+                     .image = {.rttEpoch = []() { return std::optional<std::uint32_t>{epochAt}; },
+                                    .cutsRecords = [] { return true; }}
+    });
+    CHECK(waitFor([&]() { return said.anyMessageContains("the RTT epoch stays odd"); }, 10'000ms),
+          "skipped ring: the unread bytes are skipped");
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        for(int i = 0; i != 225; ++i) { target.rtt.produce(0, frame); }
+        target.rtt.produce(0, std::array{std::byte{'q'}, std::byte{'q'}});
+        for(int i = 0; i != 5; ++i) { target.rtt.produce(0, frame); }
+    }
+    CHECK(waitFor(
+            [&]() {
+                std::scoped_lock<std::mutex> const lock{said.mutex};
+                return said.entries.size() == 230;
+            },
+            4000ms),
+          "skipped ring: the log goes on behind them");
+    r.reset();
+    CHECK(said.anyErrorContains("corrupted data removed 2 bytes")
+            && !said.anyMessageContains("ring was full when this session"),
+          "skipped ring: damage in it is no cut");
+}
+
 // the cases in their order (rtt_reader_tests.cpp runs every file's table; CMakeLists.txt CASES lists them)
 inline constexpr std::array cases{
   uc_log::test::Case{                   "framesDecode",                    framesDecode},
@@ -561,12 +733,15 @@ inline constexpr std::array cases{
   uc_log::test::Case{           "hostOffsetOutOfRange",            hostOffsetOutOfRange},
   uc_log::test::Case{       "lostConnectionReconnects",        lostConnectionReconnects},
   uc_log::test::Case{  "scriptFileReachesEveryConnect",   scriptFileReachesEveryConnect},
+  uc_log::test::Case{           "probeOfTheConnection",            probeOfTheConnection},
   uc_log::test::Case{   "restartedCountersAreNotAWrap",    restartedCountersAreNotAWrap},
   uc_log::test::Case{           "stopDecodesHeldLines",            stopDecodesHeldLines},
   uc_log::test::Case{"directReaderStopsBetweenRecords", directReaderStopsBetweenRecords},
   uc_log::test::Case{        "silentAcrossConnections",         silentAcrossConnections},
   uc_log::test::Case{         "stopWithDecoderBacklog",          stopWithDecoderBacklog},
   uc_log::test::Case{               "probeLostMidPass",                probeLostMidPass},
+  uc_log::test::Case{              "fullRingCutIsSaid",               fullRingCutIsSaid},
+  uc_log::test::Case{        "skippedRingExpectsNoCut",         skippedRingExpectsNoCut},
 };
 
 }   // namespace uc_log_test_rtt_reader::decode

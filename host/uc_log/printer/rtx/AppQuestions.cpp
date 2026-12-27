@@ -5,6 +5,7 @@
 
 #include "uc_log/printer/FilterFile.hpp"
 #include "uc_log/printer/TargetTime.hpp"
+#include "uc_log/probe/Usb.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -26,8 +27,9 @@ namespace uc_log::printer::rtx {
 
 void App::ask(Field       field,
               std::size_t index) {
-    auto const q = questionOf(field, index);
-    auto&      d = dialogState_;
+    auto const q
+      = questionOf(field, index, printer.tool, pages_.debugger.kvasir, pages_.debugger.by);
+    auto& d      = dialogState_;
     d.modal      = Modal::question;
     d.asked      = field;
     d.askedIndex = index;
@@ -82,6 +84,10 @@ std::string App::valueOf(Field       field,
     case Field::host:         return pages_.debugger.host;
     case Field::noLogTimeout: return std::to_string(pages_.debugger.noLogTimeout);
     case Field::traceRows:    return std::to_string(pages_.trace.rows);
+    case Field::profileDuration:
+        return fmt::format("{:g}",
+                           std::chrono::duration<double>(pages_.profileRequest.duration).count());
+    case Field::profileCores: return profileCoresValue(pages_.profileRequest.cores);
     }
     return {};
 }
@@ -117,7 +123,12 @@ std::vector<Choice> App::choicesFor(std::string const& text) {
     case Field::bindAddress:
         out = addressChoices(dialogState_.addresses, printer.model.bindAddress);
         break;
-    case Field::probe: out = probeChoices(printer.probes, pages_.debugger.probe); break;
+    case Field::probe:
+        out = probeChoices(printer.probes,
+                           pages_.debugger.probe,
+                           pages_.debugger.kvasir,
+                           pages_.debugger.by);
+        break;
     case Field::noLogTimeout:
         out = numberChoices({1, 2, 5, 10, 30, 60}, pages_.debugger.noLogTimeout, "s");
         break;
@@ -143,6 +154,20 @@ std::vector<Choice> App::choicesFor(std::string const& text) {
         }
     case Field::metricFilter:
         if(metrics_ != nullptr) { out = metricChoices(metrics_->metricSummaries(), text); }
+        break;
+    case Field::profileDuration:
+        {
+            auto const ms = pages_.profileRequest.duration;
+            // ticked only for a whole number of seconds
+            auto const now = ms % std::chrono::seconds{1} == std::chrono::milliseconds{0}
+                             ? static_cast<unsigned>(
+                                 std::chrono::duration_cast<std::chrono::seconds>(ms).count())
+                             : 0U;
+            out            = numberChoices({1, 2, 5, 10, 30, 60}, now, "s");
+            break;
+        }
+    case Field::profileCores:
+        out = profileCoreChoices(profileCoresValue(pages_.profileRequest.cores));
         break;
     case Field::search:
     case Field::controlPort:
@@ -256,14 +281,19 @@ bool App::answer(std::string const& text) {
         });
         break;
     case Field::probe:
+        // asked on USB or for a search: that way stays
+        if(pages_.debugger.kvasir && pages_.debugger.by == ConnectBy::usb && !text.empty()
+           && !uc_log::probe::usb::serialOf(text))
+        {
+            return wrong(fmt::format("not a serial number (8 hexadecimal digits): {:?}", text));
+        }
         pages_.debugger.probe = text;
-        pages_.debugger.usb   = true;
         notify("connect to use it");
         break;
     case Field::host:
         if(text.empty()) { return wrong("an IP address or a host name"); }
         pages_.debugger.host = text;
-        pages_.debugger.usb  = false;
+        pages_.debugger.by   = ConnectBy::address;
         notify("connect to use it");
         break;
     case Field::noLogTimeout:
@@ -313,6 +343,27 @@ bool App::answer(std::string const& text) {
             }
             pages_.metricTop    = 0;
             pages_.metricFollow = true;
+            break;
+        }
+    case Field::profileDuration:
+        {
+            auto const time = parseTargetTime(text);
+            auto const ms   = time ? std::chrono::duration_cast<std::chrono::milliseconds>(*time)
+                                   : std::chrono::milliseconds{};
+            if(ms < std::chrono::milliseconds{1} || ms > profileLongest) {
+                return wrong(fmt::format("not a time from 1 ms to 10 min: {:?}", text));
+            }
+            pages_.profileRequest.duration = ms;
+            break;
+        }
+    case Field::profileCores:
+        {
+            auto const cores = profileCoresOf(text);
+            if(!cores) {
+                return wrong(
+                  fmt::format("not core numbers 0 to 7 (empty: the attached core): {:?}", text));
+            }
+            pages_.profileRequest.cores = *cores;
             break;
         }
     }

@@ -2,11 +2,13 @@
 
 // What a click in a window's panel does, for any front end (a PageForm's actions): a command, a value the window
 // asks for in a dialog, a choice only the window holds (the USB or IP connection, the probe, the panic cause, the
-// inspect page) - those the window does itself - and what the printer does: the target (core ops, the probe), the model
-// (log file, sockets, duplex channels, statistics) and the inspector (records, panic, watches, profile). The window
+// inspect page, the profile's view) - those the window does itself - and what the printer does: the target (core ops,
+// the probe), the model (log file, sockets, duplex channels, statistics) and the inspector (records, panic, watches,
+// profile). The window
 // hands the printer's ones over as they are, with the values its dialogs or its choices filled in.
 
 #include "uc_log/printer/Commands.hpp"
+#include "uc_log/printer/ProbeInUse.hpp"
 #include "uc_log/printer/TargetOp.hpp"
 
 #include <cstddef>
@@ -33,12 +35,14 @@ enum class Field : std::uint8_t {
     host,         // a J-Link's IP address or host name
     noLogTimeout,
     traceRows,
-    watch,          // part of a data symbol's name
-    metricFilter,   // words a metric must hold for the metrics' table
+    watch,             // part of a data symbol's name
+    metricFilter,      // words a metric must hold for the metrics' table
+    profileDuration,   // how long a profile samples
+    profileCores,      // the cores it samples
 };
 
 /// The inspect tab's pages.
-enum class InspectPage : std::uint8_t { trace, watch, profile };
+enum class InspectPage : std::uint8_t { trace, watch };
 
 namespace action {
     // the window's own
@@ -51,12 +55,12 @@ namespace action {
         std::size_t index{};
     };
 
-    struct UseUsb {
-        bool usb;
+    struct ChooseWay {
+        ConnectBy by;
     };
 
     struct PickProbe {
-        std::string name;   // "" any: the only J-Link on USB
+        std::string name;   // "" any: the only one on USB, or that answers a search
     };
 
     struct PanicCause {
@@ -73,6 +77,10 @@ namespace action {
 
     struct TraceHex {};
 
+    struct ProfileView {
+        std::size_t view;   // into the result's views (RankedProfile::views)
+    };
+
     // the printer's: the target and the probe
     struct Core {
         TargetOp op;
@@ -83,8 +91,9 @@ namespace action {
     struct ListProbes {};
 
     struct Connect {
-        std::string host;    // not empty: J-Link over IP
-        std::string probe;   // else: this J-Link on USB ("" the only one)
+        ConnectBy   by;
+        std::string host;    // by address
+        std::string probe;   // on USB, by a search: this one ("" the only one)
     };
 
     struct NoLogTimeout {
@@ -146,20 +155,25 @@ namespace action {
         std::string name;
     };
 
-    struct Profile {};   // start, or stop when it runs
+    struct StartProfile {
+        target_op::ProfileStart request;
+    };
+
+    struct StopProfile {};   // the running one ends now, what it sampled is its result
 
     struct ClearProfile {};
 }   // namespace action
 
 using WindowAction = std::variant<action::Run,
                                   action::Edit,
-                                  action::UseUsb,
+                                  action::ChooseWay,
                                   action::PickProbe,
                                   action::PanicCause,
                                   action::ArmPanic,
                                   action::ShowInspect,
                                   action::TraceDelta,
                                   action::TraceHex,
+                                  action::ProfileView,
                                   action::Core,
                                   action::ResetProbe,
                                   action::ListProbes,
@@ -180,7 +194,8 @@ using WindowAction = std::variant<action::Run,
                                   action::RaisePanic,
                                   action::Watch,
                                   action::Unwatch,
-                                  action::Profile,
+                                  action::StartProfile,
+                                  action::StopProfile,
                                   action::ClearProfile>;
 
 }   // namespace uc_log::printer

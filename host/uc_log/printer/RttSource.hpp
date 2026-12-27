@@ -3,9 +3,11 @@
 // Where a session's RTT bytes come from, behind one interface so the reader's loop has no transport branches:
 // - DirectSource: the printer's own reads (printer/DirectRtt.hpp) - every byte once, every loss said. Used wherever the
 //   map gives the control block's address.
-// - DllRtt: the J-Link DLL's RTT - for a block found only by the DLL's RAM search, or by choice (UC_LOG_RTT_VIA_DLL=1,
-//   the probe's full throughput). Its known weaknesses: a stop drops what the DLL had read and not handed over, and
+// - DllRtt: the J-Link DLL's RTT - for a block found only by the DLL's RAM search, or by choice (--rtt_via_dll, the
+//   probe's full throughput). Its known weaknesses: a stop drops what the DLL had read and not handed over, and
 //   after an unannounced reset it can deliver old lines again; its only loss signals are its own counters.
+// - a Kvasir debug probe's own reading, told on its stream: uc_log/probe/ProbeRtt.hpp (not included here: only what
+//   talks to a probe pays for the probe protocol's headers).
 // - NoRtt: the image has no control block (its map names none): no ring, no RTT start - the session only serves the
 //   target requests. Without it the DLL's RAM search found the block an earlier image left in RAM.
 
@@ -13,6 +15,8 @@
 #include "uc_log/printer/Clock.hpp"
 #include "uc_log/printer/DirectRtt.hpp"
 #include "uc_log/printer/RttControlBlock.hpp"
+#include "uc_log/printer/Unfinished.hpp"
+#include "uc_log/printer/WrittenLog.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -29,6 +33,14 @@
 #include <vector>
 
 namespace uc_log::printer {
+
+/// The two words behind the RTT epoch (uc_log/detail/RttEpoch.hpp: the count of boots that logged with its mark, and
+/// its check) as a session began: which boot that session's bytes are, by its count (reader/BootCount.hpp).
+struct SessionBoots {
+    std::uint32_t logged{};
+    std::uint32_t check{};
+    bool          operator==(SessionBoots const&) const = default;
+};
 
 template<typename Transport>
 class RttSource {
@@ -52,6 +64,11 @@ public:
     /// What each ring in `outs` holds now, whole: the end of a session.
     virtual std::vector<std::span<std::byte>> drain(Outs outs) = 0;
 
+    /// The last drain() did NOT reach every ring's write offset: what the rings still hold of the boot is read later,
+    /// into the place the next source begins at (a probe whose stream had no room for the drain's passes). A record
+    /// such a drain left unfinished goes on there. A source that reads the target's own rings whole says no.
+    [[nodiscard]] virtual bool drainLeftSome() const { return false; }
+
     /// Into down ring `index`, as much as fits; the bytes taken.
     virtual std::size_t rttWrite(std::uint32_t              index,
                                  std::span<std::byte const> data) = 0;
@@ -62,8 +79,24 @@ public:
     /// Nothing reads the rings from now on but drain().
     virtual void stop() {}
 
+    /// The same, to answer a reset the firmware announced: the reader stays off the target for `pause` (a source
+    /// whose reading goes on without the reader - a probe's - is told so: it reads for a reader that does not come
+    /// back after it).
+    virtual void stopForReset(std::chrono::milliseconds /*pause*/) { stop(); }
+
+    /// Whether another client's flashing that failed holds the target (a probe's flashFailed): the flash holds no
+    /// image, so nothing is read and no reset looked for until a flashing ends or a client resets the target. Looks
+    /// at what the source was told since (a probe's stream) - after a reset was seen (`resetSeen`) whatever it knew
+    /// before: that reset may be the one that ended the flashing.
+    [[nodiscard]] virtual bool heldByAnother(bool /*resetSeen*/) { return false; }
+
     /// A boot re-initialised the block during the session (the session ends; DirectRtt only).
     [[nodiscard]] virtual bool reinitSeen() const { return false; }
+
+    /// The source ended at a boot it found in a backlog of its own and hands out nothing behind it: the boot that
+    /// runs now is another one, which the next source reads (a probe's pump: its stream holds what the probe read
+    /// on). Never for a source that reads the target's own rings: it reads the boot that runs.
+    [[nodiscard]] virtual bool endedAtABoot() const { return false; }
 
     /// A probe failure a pass kept after handing out what it had read; taken once.
     virtual std::exception_ptr takeFailure() { return nullptr; }
@@ -71,14 +104,63 @@ public:
     /// The RTT epoch the session began with; nullopt: no epoch fences this session.
     [[nodiscard]] virtual std::optional<std::uint32_t> sessionEpoch() const { return std::nullopt; }
 
+    /// The words behind that epoch as the session began, where the source read them with it (a probe's pump does);
+    /// nullopt: the reader reads them itself at the session's start (reader/BootCount.hpp).
+    [[nodiscard]] virtual std::optional<SessionBoots> sessionBoots() const { return std::nullopt; }
+
     /// The size of up ring `index`; 0: not known.
     [[nodiscard]] virtual std::uint32_t upSize(std::size_t /*index*/) const { return 0; }
+
+    /// Whether the first byte this source hands out of up ring `index` is the one the ring's read offset stood at as it
+    /// was opened: not one of a backlog of its own, and none skipped. false: no, or not known.
+    [[nodiscard]] virtual bool beginsAtReadOffset(std::size_t /*index*/) const { return false; }
+
+    /// Whether bytes of up ring `index` are known to be on their way behind what the last read handed out: for a
+    /// transport whose reads can end inside one of the target's records by its own doing (a probe's stream: a block
+    /// the pump cut, bytes that wait for the next pass's out). A frame that ends short there is not stuck - it is not
+    /// timed out while this holds. A transport that reads a ring up to its write offset says no.
+    [[nodiscard]] virtual bool moreToCome(std::size_t /*index*/) const { return false; }
+
+    /// Whether bytes of up ring `index` are lost in front of those the last read handed out, for good (RttChannel::
+    /// behindHole): asked once behind each read.
+    [[nodiscard]] virtual bool takeHole(std::size_t /*index*/) { return false; }
 
     /// The RTT epoch stayed odd at open: the bytes skipped unread then (DirectRtt::skipUnread); nullopt: it settled.
     [[nodiscard]] virtual std::optional<std::uint32_t> staleSkipped() const { return std::nullopt; }
 
     /// The pass that saw a boot wrote its last read offset into the new boot's block (DirectRtt::landed).
     [[nodiscard]] virtual std::optional<LandedReadOffset> landed() const { return std::nullopt; }
+
+    /// What a session knows when it begins, for a source that keeps the log's place across printers.
+    struct Beginning {
+        std::vector<std::uint32_t> logRings{};   // the up rings that carry log records
+        std::vector<Unfinished>
+          unfinished{};   // by up ring: what its decoder holds of the session before
+        /// The text of the string catalog the session decodes with; nullopt: the one the place names already.
+        std::optional<std::string> strings{};
+        /// Everything in front of the session is in the log file, which stands there; nullopt: it is not.
+        std::optional<WrittenLog> log{};
+    };
+
+    /// Whether begins() is wanted: the log is written out for it.
+    [[nodiscard]] virtual bool keepsPlace() const { return false; }
+
+    /// Before the session's first read.
+    virtual void begins(Beginning const& /*beginning*/) {}
+
+    /// Behind begins(): what comes next is a boot of another image than the one whose strings the session brought, and
+    /// its strings are known: nothing is handed out, a session with those takes it.
+    [[nodiscard]] virtual bool ofAnotherImage() const { return false; }
+
+    /// Asked after the bytes of a read are handed to the decoder: what to call once the lines made of everything
+    /// handed out until now are in the log file - with what the decoder holds of an unfinished record then (by up
+    /// ring), and where the log file stands that holds them (nullopt: they are not all written). Empty:
+    /// nothing to call (a source that keeps no place).
+    virtual std::function<void(std::vector<Unfinished> const&,
+                               std::optional<WrittenLog> const&)>
+    handedOut() {
+        return {};
+    }
 };
 
 template<typename Transport>
@@ -127,6 +209,10 @@ public:
 
     [[nodiscard]] std::uint32_t upSize(std::size_t index) const override {
         return rtt_.upSize(index);
+    }
+
+    [[nodiscard]] bool beginsAtReadOffset(std::size_t /*index*/) const override {
+        return !rtt_.staleSkipped();
     }
 
     [[nodiscard]] std::optional<std::uint32_t> staleSkipped() const override {

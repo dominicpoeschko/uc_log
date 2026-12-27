@@ -2,7 +2,7 @@
 
 // A halt the core made itself (the fault handler's bkpt, a panic), captured on the reader thread: the registers, the
 // mainline fault registers and the stack words (printer/HaltCapture.hpp has the struct and its `core halted:` text).
-// Only reads; whoever halted the core resumes it. Included only by JLinkRttReaderImpl.hpp.
+// Only reads; whoever halted the core resumes it. Included only by RttReaderImpl.hpp.
 
 #include "uc_log/printer/CortexM.hpp"
 #include "uc_log/printer/HaltCapture.hpp"

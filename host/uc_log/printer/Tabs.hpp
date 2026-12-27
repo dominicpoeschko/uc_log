@@ -2,8 +2,8 @@
 
 // The window's tabs, for any front end: what each shows, the key that picks it and the command that opens it. A tab
 // other than the log is a panel under the log (or the whole window, zoomed). The keys: 1 the log, 2 the build, 3 the
-// filter, 4 the settings, 5 the debugger, 6 the metrics, 7 the messages, 8 the health, 9 inspect, 0 the help; a tab
-// without a key (the marked line's details) opens by its command alone.
+// filter, 4 the settings, 5 the debugger, 6 the metrics, 7 the messages, 8 the health, 9 inspect, P the profile, 0 the
+// help; a tab without a key (the marked line's details) opens by its command alone.
 
 #include "uc_log/printer/Commands.hpp"
 
@@ -25,6 +25,7 @@ enum class Tab : std::uint8_t {
     messages,
     health,
     inspect,
+    profile,
     details,
     help
 };
@@ -47,6 +48,7 @@ inline constexpr std::array tabTable{
   TabInfo{Tab::messages, "💬", "Messages", U'7',    Command::messages},
   TabInfo{  Tab::health, "🩺",   "Health", U'8',      Command::health},
   TabInfo{ Tab::inspect, "🔬",  "Inspect", U'9',     Command::inspect},
+  TabInfo{ Tab::profile, "🔥",  "Profile", U'P',     Command::profile},
   TabInfo{ Tab::details, "🔎",     "Line",    0,     Command::details},
   TabInfo{    Tab::help, "❓",     "Help", U'0',        Command::help},
 };
@@ -73,11 +75,11 @@ static_assert(tabCount == static_cast<std::size_t>(Tab::help) + 1,
 
 constexpr TabInfo const& infoOf(Tab tab) { return tabTable[static_cast<std::size_t>(tab)]; }
 
-/// A page of boxes (filter, settings, debugger, metrics, health, inspect) - not a text panel, a list that scrolls
-/// (messages, build output, the line, help) - and not the log.
+/// A page of boxes (filter, settings, debugger, metrics, health, inspect, profile) - not a text panel, a list that
+/// scrolls (messages, build output, the line, help) - and not the log.
 constexpr bool isPage(Tab tab) {
     return tab == Tab::filter || tab == Tab::settings || tab == Tab::debugger || tab == Tab::metrics
-        || tab == Tab::health || tab == Tab::inspect;
+        || tab == Tab::health || tab == Tab::inspect || tab == Tab::profile;
 }
 
 constexpr std::optional<Tab> tabForKey(char32_t key) {

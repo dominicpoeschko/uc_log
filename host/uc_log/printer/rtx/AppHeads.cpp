@@ -32,10 +32,8 @@ void App::showButtons() {
     buttonActions_.clear();
     auto const command = [this](Command c) { return [this, c] { run(c); }; };
     if(panel_ == Tab::inspect) {
-        static constexpr std::array<std::pair<InspectPage, std::string_view>, 3> pages{
-          {{InspectPage::trace, "🧵 Trace"},
-           {InspectPage::watch, "👁 Watch"},
-           {InspectPage::profile, "⏱ Profile"}}
+        static constexpr std::array<std::pair<InspectPage, std::string_view>, 2> pages{
+          {{InspectPage::trace, "🧵 Trace"}, {InspectPage::watch, "👁 Watch"}}
         };
         for(auto const& [which, name] : pages) {
             addButton(buttons, std::string{name}, "", pages_.inspect == which, [this, which] {
@@ -67,6 +65,7 @@ void App::showButtons() {
     case Tab::debugger:
     case Tab::health:
     case Tab::inspect:
+    case Tab::profile:
     case Tab::help:     break;
     }
     if(isPage(panel_)) {

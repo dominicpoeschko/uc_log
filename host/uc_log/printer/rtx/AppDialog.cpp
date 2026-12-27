@@ -74,7 +74,8 @@ std::size_t App::dialogRows() const {
 
 bool App::leavesForField() const {
     auto const& d = dialogState_;
-    return d.modal == Modal::question && !questionOf(d.asked).firstMarked;
+    return d.modal == Modal::question
+        && !questionOf(d.asked, d.askedIndex, printer.tool, pages_.debugger.kvasir).firstMarked;
 }
 
 void App::fillDialog(bool again) {

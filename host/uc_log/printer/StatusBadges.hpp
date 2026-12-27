@@ -133,6 +133,9 @@ inline std::vector<Badge> statusBadges(StatusFacts const& f) {
     case control::FirmwareState::different:
         b.push_back({"FW ✘ MISMATCH" + times, Tone::bad, true, Command::messages});
         break;
+    case control::FirmwareState::earlier:
+        b.push_back({"FW ✘ REBUILT" + times, Tone::warn, true, Command::messages});
+        break;
     case control::FirmwareState::unchecked:
         b.push_back({"FW ?" + times, Tone::plain, false, Command::messages});
         break;

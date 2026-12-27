@@ -3,14 +3,16 @@
 // What the printer takes from the image's linker map (--map_file): the RTT control block (its address and how many
 // buffers it has), the announced-reset block, the RTT epoch and the loss ledger, all looked up in one MapSymbols
 // parse, which `Facts::map` hands on (TargetInspector, the RAM image start). Three map shapes: lld, GNU ld, and GNU
-// ld with LTO (the symbol localised, only its input-section line left).
+// ld with LTO (the symbol localised, only its input-section line left). While the target runs the build before the
+// file's, whoever keeps that one's facts has them given to everybody (hold; printer/KeptBuild.hpp).
 
 #include "uc_log/detail/BuildId.hpp"
+#include "uc_log/detail/Lifetimebound.hpp"
 #include "uc_log/detail/RttEpoch.hpp"
 #include "uc_log/printer/AnnouncedReset.hpp"
-#include "uc_log/printer/FirmwareCheck.hpp"
 #include "uc_log/printer/MapSymbols.hpp"
 #include "uc_log/printer/RttBlockInfo.hpp"
+#include "uc_log/printer/RunningImage.hpp"
 #include "uc_log/printer/TargetLoss.hpp"
 
 #include <cstdint>
@@ -23,6 +25,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace uc_log::printer {
@@ -58,8 +61,8 @@ rttBlockOf(MapSymbols const&            map,
                                        candidates));
 }
 
-// The map's facts, read once per change of the file (a rebuild under a running printer), not once per question.
-// From any thread.
+// The map's facts, read once per change of the file (a rebuild under a running printer), not once per question - or the
+// ones held, whatever the file is by then. From any thread.
 class MapFacts {
 public:
     struct Facts {
@@ -70,16 +73,38 @@ public:
         std::optional<std::uint32_t>
                                    loggedBoots;   // the count of boots that logged, after the epoch
         std::optional<LedgerPlace> ledger;
-        std::optional<BuildIdPlace> buildId;   // detail/BuildId.hpp: the RAM copy and the note
-        std::size_t ledgers{};   // ::lossLedger symbols found (more than one: none used)
+        ImagePlaces                places;   // the build id's RAM copy and note, the vector tables
+        /// The build id of the hex file read together with this map (held facts); nullopt: the hex file is asked
+        std::optional<BuildId> id;
+        std::size_t            ledgers{};   // ::lossLedger symbols found (more than one: none used)
         // the parse the facts came from, never null: the inspector's symbols, the RAM image's vector table
         std::shared_ptr<MapSnapshot const> map{std::make_shared<MapSnapshot const>()};
         std::uint64_t                      generation{};   // the parses before this one
+        std::filesystem::file_time_type
+          written{};   // when the map was; its hex file is written behind it
     };
 
     explicit MapFacts(std::filesystem::path file) : file_{std::move(file)} {}
 
+    [[nodiscard]] std::filesystem::path const& file() const UC_LOG_LIFETIMEBOUND { return file_; }
+
+    /// The facts to work with: the held ones, else the file's.
     std::shared_ptr<Facts const> get() {
+        {
+            std::scoped_lock<std::mutex> const lock{mutex_};
+            if(held_) { return held_; }
+        }
+        return ofFile();
+    }
+
+    /// `get` answers with these from now on, whatever the file becomes; null: with the file's again.
+    void hold(std::shared_ptr<Facts const> facts) {
+        std::scoped_lock<std::mutex> const lock{mutex_};
+        held_ = std::move(facts);
+    }
+
+    /// The facts of the map file as it is now.
+    std::shared_ptr<Facts const> ofFile() {
         std::error_code                    ec;
         auto const                         time = std::filesystem::last_write_time(file_, ec);
         std::scoped_lock<std::mutex> const lock{mutex_};
@@ -87,6 +112,7 @@ public:
         time_            = ec ? std::filesystem::file_time_type{} : time;
         auto facts       = read();
         facts.generation = generation_++;
+        facts.written    = time_;
         facts_           = std::make_shared<Facts const>(std::move(facts));
         return facts_;
     }
@@ -107,7 +133,10 @@ private:
             f.ledger = findLossLedger(map, f.ledgers);
             auto const note
               = map.value(uc_log::Detail::buildIdNoteSymbol);   // a linker-script name
-            if(f.epoch && note) { f.buildId = BuildIdPlace{.bootWords = *f.epoch, .note = *note}; }
+            if(f.epoch && note) {
+                f.places.buildId = BuildIdPlace{.bootWords = *f.epoch, .note = *note};
+            }
+            f.places.vectors = vectorTablesOf(map);
         }
         f.map = std::move(snapshot);
         return f;
@@ -117,6 +146,7 @@ private:
     std::mutex                      mutex_;
     std::filesystem::file_time_type time_{};
     std::shared_ptr<Facts const>    facts_;
+    std::shared_ptr<Facts const>    held_;
     std::uint64_t                   generation_{};
 };
 

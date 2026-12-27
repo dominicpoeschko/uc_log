@@ -2,10 +2,13 @@
 
 #include "uc_log/detail/Lifetimebound.hpp"
 #include "uc_log/printer/ModulePath.hpp"
+#include "uc_log/printer/ProbeInUse.hpp"
+#include "uc_log/printer/Profile.hpp"
 #include "uc_log/printer/TargetRecords.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <glaze/glaze.hpp>
 #include <initializer_list>
@@ -22,11 +25,16 @@ namespace uc_log::printer::control {
 
 inline constexpr std::string_view socketName = "control.sock";
 
-inline constexpr std::size_t   maxPieces        = 64;
-inline constexpr std::size_t   maxReadBytes     = 4096;
-inline constexpr std::uint32_t maxWaitBytes     = 8;
-inline constexpr std::uint32_t maxWaitTimeoutMs = 600'000;
-inline constexpr std::size_t   maxWriteWords    = 16;
+inline constexpr std::size_t               maxPieces        = 64;
+inline constexpr std::size_t               maxReadBytes     = 4096;
+inline constexpr std::uint32_t             maxWaitBytes     = 8;
+inline constexpr std::uint32_t             maxWaitTimeoutMs = 600'000;
+inline constexpr std::size_t               maxWriteWords    = 16;
+inline constexpr std::chrono::milliseconds maxSampleDuration{profileLongest};
+inline constexpr std::uint32_t             maxSampleCore = 7;
+/// The addresses one sample answer lists at most, over all its cores (they share it evenly): the answer's line stays
+/// below what the server's queue for a client takes (ControlServer.hpp holds the two together).
+inline constexpr std::size_t maxSampleCounts = 80'000;
 
 struct Piece {
     std::uint32_t address{};
@@ -35,7 +43,9 @@ struct Piece {
 
 enum class Condition : std::uint8_t { changed, eq, ne, lt, gt };
 enum class Stream : std::uint8_t { log, messages, metrics };
-enum class FirmwareState : std::uint8_t { unchecked, match, different };
+/// `earlier`: the target runs the build before the one the printer's files are of now, and the printer decodes with that
+/// build's files, which it kept (KeptBuild.hpp).
+enum class FirmwareState : std::uint8_t { unchecked, match, different, earlier };
 /// Mirrors uc_log::LogLevel.
 enum class Level : std::uint8_t { trace, debug, info, warn, error, crit };
 /// What a `records` request reads: `crash` the fault record, its stack snapshot and the panic record; `health` the
@@ -124,6 +134,18 @@ struct Unit {
     std::string unit;
 };
 
+/// Where the cores spend their time: their program counter (DWT_PCSR) sampled for `duration`, answered with how often
+/// each address was met. A debug probe that samples by itself does it between its other work, as fast as its wires
+/// go, on any of the chip's cores; through any other probe the printer samples read by read, and only the core it is
+/// attached to. The log goes on meanwhile. One at a time.
+struct Sample {
+    /// The chip's cores (0 to 7); none: the one the printer is attached to.
+    std::vector<std::uint32_t> cores;
+    std::chrono::milliseconds  duration{};
+    /// The most addresses listed for a core, the most sampled first; absent: all.
+    std::optional<std::uint32_t> top;
+};
+
 /// Filters apply to the log stream only. `since_seq` / `last` send the history first, then a
 /// BacklogEnd; `follow` false closes the connection after it.
 struct Subscribe {
@@ -151,11 +173,13 @@ using Request = std::variant<Ping,
                              WriteRegisters,
                              Records,
                              RaisePanic,
-                             Unit>;
+                             Unit,
+                             Sample>;
 
 struct PingAnswer {};
 
-/// Target flash compared with the hex file at session start; `build` = CRC-32 of its data bytes.
+/// Target flash compared with the hex file at session start; `build` = CRC-32 of its data bytes (`earlier`: of the kept
+/// build's).
 struct FirmwareCheck {
     FirmwareState                state{FirmwareState::unchecked};
     std::optional<std::uint32_t> build;
@@ -177,8 +201,14 @@ struct StatusAnswer {
     std::uint64_t targetLost{};
     // bytes of log the printer read from the target's rings since it started (a throughput measurement's counter)
     std::uint64_t rttBytes{};
-    // the serial number of the J-Link it holds (0 before the first session)
-    std::uint32_t probeSerial{};
+    // how the printer reaches its target (--backend), and the probe of its last connection: its serial number (0
+    // before the first) and, where the printer knows it, the way to it, a Kvasir probe's firmware build and its SWCLK
+    // as it is now (a J-Link tells neither of the two)
+    Backend                    backend{Backend::jlink};
+    std::uint32_t              probeSerial{};
+    std::optional<ProbeWay>    probeWay{};
+    std::optional<std::string> probeBuild{};
+    std::optional<Kilohertz>   swclk{};
 };
 
 /// What a message is when it is not a plain one; the key is absent for a plain message. `halt`: the core halted on its
@@ -391,6 +421,32 @@ struct UnitAnswer {
     double       toBase{1.0};
 };
 
+struct SampleCount {
+    std::uint32_t pc{};
+    std::uint64_t count{};
+};
+
+/// `samples` is `none`, `uncounted` and `counted` together.
+struct SampleCore {
+    std::uint32_t core{};
+    std::uint64_t samples{};   // reads of the core's sampled program counter
+    std::uint64_t none{};      // of them without an address: the core halted or asleep
+    /// Of them in no count: a probe's table had no room, or the printer holds its most addresses of a core already
+    /// (1048576). 0 while all is right.
+    std::uint64_t uncounted{};
+    std::uint64_t counted{};     // of them in a count, listed below or not
+    std::uint64_t failed{};      // reads, or bursts of them, the target did not answer
+    std::uint32_t addresses{};   // different addresses sampled
+    /// The addresses (bit 0 clear) by how often they were sampled, the most first, at most `top`.
+    std::vector<SampleCount> counts;
+};
+
+struct SampleAnswer {
+    std::int64_t              unixUs{};
+    std::chrono::microseconds lasted{};
+    std::vector<SampleCore>   cores;   // lowest core first
+};
+
 struct Error {
     std::string error;
 };
@@ -411,6 +467,7 @@ using Answer = std::variant<PingAnswer,
                             RecordsAnswer,
                             RaisePanicAnswer,
                             UnitAnswer,
+                            SampleAnswer,
                             Error>;
 
 /// The columns of a .rttlog row, and `seq`: numbered from 0 at the printer's start.
@@ -482,7 +539,25 @@ struct glz::meta<uc_log::printer::control::Stream> {
 template<>
 struct glz::meta<uc_log::printer::control::FirmwareState> {
     using enum uc_log::printer::control::FirmwareState;
-    static constexpr auto value = glz::enumerate(unchecked, match, different);
+    static constexpr auto value = glz::enumerate(unchecked, match, different, earlier);
+};
+
+template<>
+struct glz::meta<uc_log::printer::Backend> {
+    using enum uc_log::printer::Backend;
+    static constexpr auto value = glz::enumerate(jlink, probe);
+};
+
+template<>
+struct glz::meta<uc_log::printer::ProbeWay> {
+    using enum uc_log::printer::ProbeWay;
+    static constexpr auto value = glz::enumerate(usb, network);
+};
+
+// a number: the key names the unit
+template<>
+struct glz::meta<uc_log::printer::Kilohertz> {
+    static constexpr auto value = &uc_log::printer::Kilohertz::count;
 };
 
 template<>
@@ -521,7 +596,8 @@ struct glz::meta<uc_log::printer::control::Request> {
                                                        "write_registers",
                                                        "records",
                                                        "raise_panic",
-                                                       "unit"};
+                                                       "unit",
+                                                       "sample"};
 };
 
 template<>
@@ -543,6 +619,7 @@ struct glz::meta<uc_log::printer::control::Answer> {
                                                        "records",
                                                        "raise_panic",
                                                        "unit",
+                                                       "sample",
                                                        "error"};
 };
 
@@ -558,6 +635,39 @@ struct glz::meta<uc_log::printer::control::Wait> {
         return uc_log::printer::control::wireKey(member,
                                                  {
                                                    {"timeoutMs", "timeout_ms"}
+        });
+    }
+};
+
+// The durations' names, which the JSON schema keys their definitions by: glaze has none of its own for a duration
+// and would take the compiler's spelling of the type, a different one with every compiler.
+template<>
+struct glz::meta<std::chrono::milliseconds> {
+    static constexpr std::string_view name = "std::chrono::milliseconds";
+};
+
+template<>
+struct glz::meta<std::chrono::microseconds> {
+    static constexpr std::string_view name = "std::chrono::microseconds";
+};
+
+template<>
+struct glz::meta<uc_log::printer::control::Sample> {
+    static constexpr std::string_view rename_key(std::string_view member UC_LOG_LIFETIMEBOUND) {
+        return uc_log::printer::control::wireKey(member,
+                                                 {
+                                                   {"duration", "duration_ms"}
+        });
+    }
+};
+
+template<>
+struct glz::meta<uc_log::printer::control::SampleAnswer> {
+    static constexpr std::string_view rename_key(std::string_view member UC_LOG_LIFETIMEBOUND) {
+        return uc_log::printer::control::wireKey(member,
+                                                 {
+                                                   {"unixUs",   "unix_us"},
+                                                   {"lasted", "lasted_us"}
         });
     }
 };
@@ -584,7 +694,10 @@ struct glz::meta<uc_log::printer::control::StatusAnswer> {
                                                    {   "ramImage",    "ram_image"},
                                                    { "targetLost",  "target_lost"},
                                                    {   "rttBytes",    "rtt_bytes"},
-                                                   {"probeSerial", "probe_serial"}
+                                                   {"probeSerial", "probe_serial"},
+                                                   {   "probeWay",    "probe_way"},
+                                                   { "probeBuild",  "probe_build"},
+                                                   {      "swclk",    "swclk_khz"}
         });
     }
 };

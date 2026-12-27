@@ -30,8 +30,15 @@ function(target_add_uc_log_rtt_jlink targetname)
         # the network J-Link's address, or a probe by serial number or nickname
         "JLINK_IP --host value"
         "JLINK_PROBE --probe value"
+        # jlink (default) or probe: a Kvasir debug probe at JLINK_IP, on USB (USB_PROBE), or without either the one a
+        # search finds that JLINK_PROBE names - instead of a J-Link
+        "BACKEND --backend value"
+        # with BACKEND probe: the Kvasir debug probe on USB - any, or its serial number (eight hexadecimal digits)
+        "USB_PROBE --usb_probe value"
         # a J-Link script the DLL runs at every connect (e.g. one whose InitTarget() opens a chip locked by a debug key)
         "JLINK_SCRIPT_FILE --jlink_script_file value"
+        # a file with an RP2350's debug key, which a Kvasir debug probe enters at every attach (BACKEND probe)
+        "DEBUG_KEY_FILE --debug_key_file value"
         # `w4 <address> <value>` lines written before every reset and download (e.g. RP core 1 parking)
         "PRE_RESET_COMMANDS --pre_reset_command list"
         # <offset>: the firmware check reads the flash through its uncached alias (address + offset)
@@ -55,6 +62,10 @@ function(target_add_uc_log_rtt_jlink targetname)
         "LOG_FILTER --log_filter value"
         # RTT through the J-Link DLL's own RTT: the max-throughput mode, which can drop or repeat lines unannounced
         "RTT_VIA_DLL --rtt_via_dll flag"
+        # on a Kvasir debug probe: the printer reads the rings itself through it, not the probe's own reader
+        "RTT_VIA_PRINTER --rtt_via_printer flag"
+        # a target that is stuck, silent or locked up is not reset by itself: not by the printer, not by a Kvasir probe
+        "LEAVE_STUCK --leave_stuck flag"
         # 1|2|3, a test switch: a stall starts the recovery ladder at this step
         "STALL_FIRST_STEP --stall_first_step value")
 

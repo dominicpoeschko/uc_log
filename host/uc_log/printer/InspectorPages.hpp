@@ -1,8 +1,8 @@
 #pragma once
 
 // The inspector's pages of a window, for any front end: health (the sanitizer count, the last halt, the fault and
-// panic records, the stacks; read now, clear, raise a panic), the trace rings, the watches (a data symbol picked by
-// part of its name, its value read a few times a second) and the profile - as panel rows from the inspector's
+// panic records, the stacks; read now, clear, raise a panic), the trace rings and the watches (a data symbol picked by
+// part of its name, its value read a few times a second) - as panel rows from the inspector's
 // Snapshot, boxes of rows whose buttons carry a WindowAction (a PageForm). `now` says what changed just now: no clock
 // is read here.
 
@@ -380,48 +380,6 @@ inline Page watchForm(Inspection const& s,
                                toned(recent ? Tone::warn : Tone::info, watchValue(w.value)),
                                label(fmt::format("   {} change(s)", w.changes))});
         }
-    }
-    return p;
-}
-
-inline Page profileForm(Inspection const& s,
-                        std::size_t       maxRows) {
-    using namespace Detail;
-    Page       p;
-    auto const total = s.profileSamples;
-    p.tool(s.profiling ? "■ Stop" : "▶ Start",
-           WindowAction{action::Profile{}},
-           s.profiling ? ButtonLook::danger : ButtonLook::go);
-    p.tool("🗑 Clear", WindowAction{action::ClearProfile{}});
-    auto& head = p.box("⏱ Profile", true);
-    head.push_back(
-      note("self time by function of the map (DWT_PCSR); inline frames and source lines: "
-           "kvasir_bench.py profile"));
-    head.push_back({toned(
-      s.profiling ? Tone::ok : Tone::plain,
-      fmt::format(
-        "{} {} samples over {:.1f} s ({:.0f}/s){}{}",
-        s.profiling ? (total == 0 ? "● waiting for the target," : "● sampling,") : "○ stopped,",
-        total,
-        s.profileSeconds,
-        s.profileSeconds > 0 ? static_cast<double>(total) / s.profileSeconds : 0.0,
-        s.profileNone != 0 ? fmt::format(", {} without a PC (halted / Secure)", s.profileNone)
-                           : std::string{},
-        s.profileOutside != 0 ? fmt::format(", {} in no function of the map", s.profileOutside)
-                              : std::string{}))});
-    if(!s.profileError.empty()) { head.push_back({toned(Tone::bad, s.profileError)}); }
-    if(s.profile.empty()) { return p; }
-    auto& top = p.box("🔥 Where the time goes", true);
-    for(std::size_t i = 0; i != std::min(s.profile.size(), maxRows); ++i) {
-        auto const& r = s.profile[i];
-        auto const  pct
-          = total != 0 ? 100.0 * static_cast<double>(r.samples) / static_cast<double>(total) : 0.0;
-        top.push_back({
-          toned(Tone::info, fmt::format("{:6.1f} % ", pct)),
-          toned(Tone::info, gaugeText(pct / 100.0, 12)),
-          label("  "),
-          PanelPart{RunKind::function, 0, {}, shortName(r.name)}
-        });
     }
     return p;
 }

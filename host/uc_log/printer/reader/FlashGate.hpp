@@ -1,7 +1,7 @@
 #pragma once
 
 // The reader's reads of the image in flash (the firmware check, the decode gate, a control-socket read in the flash
-// window) and its looks at DHCSR.S_RESET_ST, which those reads share. Included only by JLinkRttReaderImpl.hpp.
+// window) and its looks at DHCSR.S_RESET_ST, which those reads share. Included only by RttReaderImpl.hpp.
 //
 // Only while the flash is mapped: while a boot ROM drives the flash interface by hand, a read through the XIP window
 // collides with its transfer - the RP2040's ROM, reading boot2 in plain SPI mode, then waits for good, and the XIP
@@ -15,9 +15,9 @@
 #include "uc_log/detail/Lifetimebound.hpp"
 #include "uc_log/printer/Clock.hpp"
 #include "uc_log/printer/CortexM.hpp"
-#include "uc_log/printer/JLinkRttReader.hpp"
 #include "uc_log/printer/Le32.hpp"
 #include "uc_log/printer/MessageLog.hpp"
+#include "uc_log/printer/RttReader.hpp"
 #include "uc_log/printer/TargetHealth.hpp"
 
 #include <algorithm>
@@ -71,11 +71,14 @@ public:
         return aside || (dhcsr && (*dhcsr & uc_log::printer::cortex_m::dhcsrResetSt) != 0);
     }
 
-    /// A reader of the flash through the gate, for one connection.
-    uc_log::printer::DirectMemoryRead
-    read(TransportT& jlink UC_LOG_LIFETIMEBOUND) UC_LOG_LIFETIMEBOUND {
-        return [this, &jlink, first = true, stopped = false](std::uint32_t        address,
-                                                             std::span<std::byte> out) mutable {
+    /// A reader of the flash through the gate, for one connection. `leave`: asked while its first read waits for the
+    /// flash, true fails that read at once (empty: never).
+    uc_log::printer::DirectMemoryRead read(TransportT& jlink                  UC_LOG_LIFETIMEBOUND,
+                                           uc_log::printer::LeaveCheck const& leave
+                                           = {}) UC_LOG_LIFETIMEBOUND {
+        return [this, &jlink, waitUntil = leave, first = true, stopped = false](
+                 std::uint32_t        address,
+                 std::span<std::byte> out) mutable {
             if(stopped) { return false; }
             if(window_ && !inWindow(address, static_cast<std::uint32_t>(out.size()))) {
                 // RAM (the build id): no boot ROM drives it, nothing to wait for
@@ -86,7 +89,7 @@ public:
             }
             auto const wait
               = std::exchange(first, false) ? readyWait : std::chrono::milliseconds{0};
-            if(!mapped(jlink, wait) || resetDuringRead(jlink)) {
+            if(!mapped(jlink, wait, waitUntil) || resetDuringRead(jlink)) {
                 stopped = stopped || resetSeenAside_;
                 return false;
             }
@@ -118,9 +121,10 @@ private:
         return true;
     }
 
-    // every condition holds on one read, within `wait`
-    bool mapped(TransportT&               jlink,
-                std::chrono::milliseconds wait) {
+    // every condition holds on one read, within `wait` - given up at `leave`
+    bool mapped(TransportT&                        jlink,
+                std::chrono::milliseconds          wait,
+                uc_log::printer::LeaveCheck const& leave) {
         auto const deadline = Clock::now() + wait;
         bool       checked  = wait.count() == 0;
         while(true) {
@@ -131,6 +135,7 @@ private:
             if(isMapped) { return true; }
             if(!std::exchange(checked, true) && healthLook_(jlink)) { return false; }
             if(Clock::now() >= deadline) { break; }
+            if(leave && leave()) { return false; }
             Clock::sleep_for(readyPoll);
         }
         if(wait.count() != 0) {

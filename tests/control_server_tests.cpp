@@ -6,6 +6,7 @@
 #include "support/FakeTargetPort.hpp"
 #include "uc_log/printer/ControlServer.hpp"
 #include "uc_log/printer/DuplexChannelServer.hpp"
+#include "uc_log/printer/SocketPath.hpp"
 #include "uc_log/printer/SocketSession.hpp"
 
 #include <algorithm>
@@ -363,6 +364,14 @@ void testControlServer(boost::asio::ip::address const&               loopback,
             CHECK(std::holds_alternative<ctl::Error>(refused)
                     && std::get<ctl::Error>(refused).error.starts_with("busy"),
                   "a wait past the limit is refused");
+            auto const sample
+              = answerOf(extra.ask(R"({"cmd":"sample","cores":[],"duration_ms":10000})"
+                                   "\n"));
+            CHECK(std::holds_alternative<ctl::Error>(sample)
+                    && std::get<ctl::Error>(sample).error
+                         == fmt::format("busy: {} waits, samples, resets or flashes already run",
+                                        limit),
+                  "and so is a sample: one of the long requests");
             CHECK(std::holds_alternative<ctl::ReadAnswer>(answerOf(extra.ask(readLine))),
                   "a read is still answered");
             waiters.clear();
@@ -885,16 +894,18 @@ void testDuplexAcrossSessions(boost::asio::ip::address const& loopback,
       []() {},
       dir};
     boost::asio::io_context clientIo;
-    auto const              path        = dir / "duplex.0.sock";
-    auto const              control     = uc_log::printer::DuplexChannelDesc{.ordinal   = 0,
-                                                                             .name      = "control",
-                                                                             .upIndex   = 1,
-                                                                             .downIndex = 1};
-    auto const              unnamed     = uc_log::printer::DuplexChannelDesc{.ordinal   = 0,
-                                                                             .name      = "duplex0",
-                                                                             .upIndex   = 1,
-                                                                             .downIndex = 1};
-    auto const              takesClient = [&] {
+    // where the hub binds it: under a short path in /tmp when dir / name is too long for sun_path (a TMPDIR under a
+    // long home path made this test fail for every run that set one)
+    auto const path        = uc_log::printer::unixSocketPath(dir, "duplex.0.sock");
+    auto const control     = uc_log::printer::DuplexChannelDesc{.ordinal   = 0,
+                                                                .name      = "control",
+                                                                .upIndex   = 1,
+                                                                .downIndex = 1};
+    auto const unnamed     = uc_log::printer::DuplexChannelDesc{.ordinal   = 0,
+                                                                .name      = "duplex0",
+                                                                .upIndex   = 1,
+                                                                .downIndex = 1};
+    auto const takesClient = [&] {
         if(!fs::is_socket(path)) { return false; }
         local::socket             client{clientIo};
         boost::system::error_code ec;

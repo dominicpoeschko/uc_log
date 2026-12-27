@@ -2,6 +2,11 @@
   "request": {
     "type": "object",
     "$defs": {
+      "std::chrono::milliseconds": {
+        "type": "integer",
+        "minimum": -9223372036854775808,
+        "maximum": 9223372036854775807
+      },
       "std::vector<std::string>": {
         "type": "array",
         "items": {
@@ -454,9 +459,41 @@
           "cmd"
         ],
         "title": "unit"
+      },
+      {
+        "type": "object",
+        "properties": {
+          "cmd": {
+            "const": "sample"
+          },
+          "cores": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/uint32_t"
+            }
+          },
+          "duration_ms": {
+            "$ref": "#/$defs/std::chrono::milliseconds"
+          },
+          "top": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/uint32_t"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "cmd"
+        ],
+        "title": "sample"
       }
     ],
-    "title": "std::variant<uc_log::printer::control::Ping, uc_log::printer::control::Status, uc_log::printer::control::Messages, uc_log::printer::control::Read, uc_log::printer::control::Wait, uc_log::printer::control::Reset, uc_log::printer::control::Flash, uc_log::printer::control::Subscribe, uc_log::printer::control::Write, uc_log::printer::control::Halt, uc_log::printer::control::Go, uc_log::printer::control::Registers, uc_log::printer::control::WriteRegisters, uc_log::printer::control::Records, uc_log::printer::control::RaisePanic, uc_log::printer::control::Unit>"
+    "title": "std::variant<uc_log::printer::control::Ping, uc_log::printer::control::Status, uc_log::printer::control::Messages, uc_log::printer::control::Read, uc_log::printer::control::Wait, uc_log::printer::control::Reset, uc_log::printer::control::Flash, uc_log::printer::control::Subscribe, uc_log::printer::control::Write, uc_log::printer::control::Halt, uc_log::printer::control::Go, uc_log::printer::control::Registers, uc_log::printer::control::WriteRegisters, uc_log::printer::control::Records, uc_log::printer::control::RaisePanic, uc_log::printer::control::Unit, uc_log::printer::control::Sample>"
   },
   "answer": {
     "type": "object",
@@ -476,6 +513,11 @@
         "minimum": -9223372036854775808,
         "maximum": 9223372036854775807
       },
+      "std::chrono::microseconds": {
+        "type": "integer",
+        "minimum": -9223372036854775808,
+        "maximum": 9223372036854775807
+      },
       "std::vector<std::string>": {
         "type": "array",
         "items": {
@@ -487,6 +529,11 @@
         "items": {
           "$ref": "#/$defs/uint32_t"
         }
+      },
+      "uc_log::printer::Kilohertz": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 4294967295
       },
       "uint16_t": {
         "type": "integer",
@@ -526,6 +573,19 @@
       {
         "type": "object",
         "properties": {
+          "backend": {
+            "type": "string",
+            "oneOf": [
+              {
+                "title": "jlink",
+                "const": "jlink"
+              },
+              {
+                "title": "probe",
+                "const": "probe"
+              }
+            ]
+          },
           "cmd": {
             "const": "status"
           },
@@ -559,6 +619,10 @@
                   {
                     "title": "different",
                     "const": "different"
+                  },
+                  {
+                    "title": "earlier",
+                    "const": "earlier"
                   }
                 ]
               }
@@ -574,8 +638,34 @@
           "log_seq": {
             "$ref": "#/$defs/uint64_t"
           },
+          "probe_build": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "probe_serial": {
             "$ref": "#/$defs/uint32_t"
+          },
+          "probe_way": {
+            "anyOf": [
+              {
+                "type": "string",
+                "oneOf": [
+                  {
+                    "title": "usb",
+                    "const": "usb"
+                  },
+                  {
+                    "title": "network",
+                    "const": "network"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "ram_image": {
             "type": "boolean"
@@ -591,6 +681,16 @@
           },
           "started_us": {
             "$ref": "#/$defs/int64_t"
+          },
+          "swclk_khz": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/uc_log::printer::Kilohertz"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "target_lost": {
             "$ref": "#/$defs/uint64_t"
@@ -1657,6 +1757,70 @@
         "type": "object",
         "properties": {
           "cmd": {
+            "const": "sample"
+          },
+          "cores": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "addresses": {
+                  "$ref": "#/$defs/uint32_t"
+                },
+                "core": {
+                  "$ref": "#/$defs/uint32_t"
+                },
+                "counted": {
+                  "$ref": "#/$defs/uint64_t"
+                },
+                "counts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "count": {
+                        "$ref": "#/$defs/uint64_t"
+                      },
+                      "pc": {
+                        "$ref": "#/$defs/uint32_t"
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "failed": {
+                  "$ref": "#/$defs/uint64_t"
+                },
+                "none": {
+                  "$ref": "#/$defs/uint64_t"
+                },
+                "samples": {
+                  "$ref": "#/$defs/uint64_t"
+                },
+                "uncounted": {
+                  "$ref": "#/$defs/uint64_t"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "lasted_us": {
+            "$ref": "#/$defs/std::chrono::microseconds"
+          },
+          "unix_us": {
+            "$ref": "#/$defs/int64_t"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "cmd"
+        ],
+        "title": "sample"
+      },
+      {
+        "type": "object",
+        "properties": {
+          "cmd": {
             "const": "error"
           },
           "error": {
@@ -1670,7 +1834,7 @@
         "title": "error"
       }
     ],
-    "title": "std::variant<uc_log::printer::control::PingAnswer, uc_log::printer::control::StatusAnswer, uc_log::printer::control::MessagesAnswer, uc_log::printer::control::ReadAnswer, uc_log::printer::control::WaitAnswer, uc_log::printer::control::ResetAnswer, uc_log::printer::control::FlashAnswer, uc_log::printer::control::SubscribeAnswer, uc_log::printer::control::WriteAnswer, uc_log::printer::control::HaltAnswer, uc_log::printer::control::GoAnswer, uc_log::printer::control::RegistersAnswer, uc_log::printer::control::WriteRegistersAnswer, uc_log::printer::control::RecordsAnswer, uc_log::printer::control::RaisePanicAnswer, uc_log::printer::control::UnitAnswer, uc_log::printer::control::Error>"
+    "title": "std::variant<uc_log::printer::control::PingAnswer, uc_log::printer::control::StatusAnswer, uc_log::printer::control::MessagesAnswer, uc_log::printer::control::ReadAnswer, uc_log::printer::control::WaitAnswer, uc_log::printer::control::ResetAnswer, uc_log::printer::control::FlashAnswer, uc_log::printer::control::SubscribeAnswer, uc_log::printer::control::WriteAnswer, uc_log::printer::control::HaltAnswer, uc_log::printer::control::GoAnswer, uc_log::printer::control::RegistersAnswer, uc_log::printer::control::WriteRegistersAnswer, uc_log::printer::control::RecordsAnswer, uc_log::printer::control::RaisePanicAnswer, uc_log::printer::control::UnitAnswer, uc_log::printer::control::SampleAnswer, uc_log::printer::control::Error>"
   },
   "event": {
     "type": "object",

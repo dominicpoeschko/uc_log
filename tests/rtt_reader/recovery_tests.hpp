@@ -366,11 +366,14 @@ inline void lockupRecoveryKeepsAnswering() {
           0,
           0x0007'0000,
           1,
-          viaGate ? std::function<bool(uc_log::printer::DirectMemoryRead const&)>{[&gateOpen](
-                                                                                    auto const&) {
-              return gateOpen.load();
-          }}
-                  : std::function<bool(uc_log::printer::DirectMemoryRead const&)>{});
+          viaGate
+            ? std::function<bool(uc_log::printer::DirectMemoryRead const&,
+                                 uc_log::printer::LeaveCheck const&)>{[&gateOpen](auto const&,
+                                                                                  auto const&) {
+                  return gateOpen.load();
+              }}
+            : std::function<bool(uc_log::printer::DirectMemoryRead const&,
+                                 uc_log::printer::LeaveCheck const&)>{});
         CHECK(waitFor([&]() { return shared.resets.load() > resetsBefore; }, 8000ms),
               viaGate ? "lockup behind a closed gate: reset" : "lockup in a quiet session: reset");
         int answered = 0;
@@ -424,8 +427,7 @@ inline void parkedInBootRom() {
            = []() { return uc_log::printer::RttBlockInfo{FakeTransport::Shared::ramBase, 1}; },
            .catalogText = "hello direct",
            .options
-           = {.park
-              = BasicJLinkRttReader<FakeTransport>::ParkSignature{word, rescued, rescued, 0x30}}});
+           = {.park = BasicRttReader<FakeTransport>::ParkSignature{word, rescued, rescued, 0x30}}});
         CHECK(waitFor([&]() { return r->sessionCount() >= 1; }, 3000ms),
               "park: a session runs first");
         auto const resetsBefore = shared.resets.load();
@@ -443,12 +445,13 @@ inline void parkedInBootRom() {
         blockId(false);
         shared.coreWasReset = true;
         if(asleep) {
-            CHECK(waitFor(
-                    [&]() {
-                        return parked.anyErrorContains("J-Link parked the target in its boot ROM");
-                    },
-                    4000ms),
-                  "park: said as an error");
+            CHECK(
+              waitFor(
+                [&]() { return parked.anyErrorContains("the target is parked in its boot ROM"); },
+                4000ms),
+              "park: said as an error");
+            CHECK(!parked.anyErrorContains("J-Link"),
+                  "park: said without naming a debugger the backend may not be");
             CHECK(waitFor([&]() { return shared.resets.load() > resetsBefore; }, 3000ms),
                   "park: the printer resets it");
             CHECK(waitFor(
@@ -463,7 +466,8 @@ inline void parkedInBootRom() {
                           4000ms),
                   "park: the word alone is said, not acted on");
             Clock::sleep_for(1500ms);
-            CHECK(shared.resets.load() == resetsBefore && !parked.anyErrorContains("J-Link parked"),
+            CHECK(shared.resets.load() == resetsBefore
+                    && !parked.anyErrorContains("parked in its boot ROM"),
                   "park: no reset while the core is awake");
         }
         r.reset();
@@ -519,8 +523,7 @@ inline void parkInTheGate() {
             = []() { return uc_log::printer::RttBlockInfo{FakeTransport::Shared::ramBase, 1}; },
             .catalogText = "hello direct",
             .options
-            = {.park
-               = BasicJLinkRttReader<FakeTransport>::ParkSignature{word, rescued, rescued, 0x30},
+            = {.park = BasicRttReader<FakeTransport>::ParkSignature{word, rescued, rescued, 0x30},
                     .flashReady = {{FakeTransport::Shared::ssiWord, 0x300, 0x300}}}
         });
         connectedAt->store(Clock::now());

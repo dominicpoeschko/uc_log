@@ -116,7 +116,9 @@ void roundTrip() {
                       0,
                       emptyCatalog(),
                       [&](std::string_view e) { errors.emplace_back(e); },
-                      true);
+                      true,
+                      false,
+                      false);
     }
     CHECKF(errors.empty(),
            "%zu decoder errors, first: %s",
@@ -295,6 +297,26 @@ void checker() {
         feed(0, "LS|BOOT|51939|x");
         CHECKF(c.count(K::bootGap) == 0, "a restart row: no gap across it, %s", c.report().c_str());
     }
+    {   // a restart for another cause (a probe's freeing of a stuck bus): the same, known by the row's start
+        uc_log::stress::Checker  c;
+        std::vector<std::string> keep;
+        keep.reserve(4);
+        auto feed = [&](unsigned ch, std::string m, std::string_view mod = "") {
+            keep.push_back(std::move(m));
+            c.row(row(ch, keep.back(), mod));
+        };
+        feed(0, "LS|BOOT|9723|x");
+        feed(
+          0xFFFF,
+          "⚠ the boot count starts again: the target's RAM was not kept: the probe reset the chip "
+          "to free its stuck bus (a debug reset)",
+          "uc_log");
+        feed(0, "LS|BOOT|51938|x");
+        feed(0, "LS|BOOT|51939|x");
+        CHECKF(c.count(K::bootGap) == 0,
+               "a restart row of another cause: no gap across it, %s",
+               c.report().c_str());
+    }
     {   // across the count's 16-bit wrap
         uc_log::stress::Checker  c;
         std::vector<std::string> keep;
@@ -311,7 +333,7 @@ void checker() {
     one(
       [](auto& feed, auto&) {
           feed(0, "LS|BOOT|3|x");
-          feed(0xFFFF, "⚠ 1 boot passed unread (boots that logged 7 -> 9)", "uc_log");
+          feed(0xFFFF, "⚠ 1 boot passed unread (boots that logged 3 -> 4)", "uc_log");
           feed(0, "LS|BOOT|6|x");
       },
       K::bootGap,
@@ -319,7 +341,7 @@ void checker() {
     one(
       [](auto& feed, auto&) {
           feed(0, "LS|BOOT|3|x");
-          feed(0xFFFF, "⚠ 1 boot passed unread (boots that logged 7 -> 9)", "uc_log");
+          feed(0xFFFF, "⚠ 1 boot passed unread (boots that logged 3 -> 4)", "uc_log");
           feed(0, "LS|BOOT|4|x");
       },
       K::bootGap,
@@ -331,13 +353,25 @@ void checker() {
             keep.push_back(std::move(m));
             c.row(row(ch, keep.back(), mod));
         };
-        keep.reserve(10);
+        keep.reserve(20);
         feed(0, "LS|BOOT|3|x");
-        feed(0xFFFF, "⚠ 2 boots passed unread (boots that logged 7 -> 10)", "uc_log");
+        feed(0xFFFF, "⚠ 2 boots passed unread (boots that logged 3 -> 5)", "uc_log");
+        // (a printer killed behind saying it, and the next one)
+        feed(0xFFFF, "⚠ 2 boots passed unread (boots that logged 3 -> 5)", "uc_log");
         feed(0, "LS|BOOT|6|x");
         CHECKF(c.count(K::bootGap) == 0 && c.report().contains("said by the printer) 2"),
                "a gap the printer counted exactly is no anomaly, and the report counts it: %s",
                c.report().c_str());
+        feed(0, "LS|BOOT|65534|x");
+        auto const before = c.count(K::bootGap);
+        feed(0xFFFF, "⚠ 2 boots passed unread (boots that logged 65534 -> 0)", "uc_log");
+        feed(0, "LS|BOOT|1|x");
+        CHECKF(c.count(K::bootGap) == before, "across the count's wrap: %s", c.report().c_str());
+        feed(0xFFFF, "⚠ 2 boots passed unread (boots that logged 1 -> 3)", "uc_log");
+        feed(0xFFFF, "⚠ the boot count starts again: why", "uc_log");
+        feed(0, "LS|BOOT|1|x");
+        feed(0, "LS|BOOT|2|x");
+        CHECKF(c.count(K::bootGap) == before, "not across a restart: %s", c.report().c_str());
     }
     one(
       [](auto& feed, auto&) {
@@ -358,6 +392,166 @@ void checker() {
            auto& c) { c.status("[error] channel 0 resync: dropped 12 bytes of 1 stuck frame"); },
         K::printer,
         "a printer resync");
+}
+
+// 2b. a loss the TOTAL line carries: producer 0 lost its last records, so the ring's next record - the one that
+//     reports the loss - is TOTAL|0 itself: an accounting failure with exactly the records the row right before
+//     TOTAL|0 announced. The announcement is the boot's, not the next boot's; a tail lost without one is still
+//     caught.
+void lossBeforeTheTotal() {
+    using K = uc_log::stress::Checker::Kind;
+    for(bool const announced : {true, false}) {
+        uc_log::stress::Checker  c;
+        std::vector<std::string> keep;
+        keep.reserve(400);
+        auto feed = [&](unsigned ch, std::string m, std::string_view mod = "") {
+            keep.push_back(std::move(m));
+            c.row(row(ch, keep.back(), mod));
+        };
+        feed(0, "LS|BOOT|0|6 producers|12 shapes");
+        for(std::uint32_t s = 0; s < 50; ++s) {
+            for(unsigned p = 0; p < uc_log::stress::numProducers; ++p) {
+                if(p == 0 && s >= 41) { continue; }   // producer 0's last 9 records: lost
+                feed(uc_log::stress::channelOf[p], uc_log::stress::expectedText(p, 0, s));
+            }
+        }
+        for(unsigned p = 1; p < uc_log::stress::numProducers; ++p) {
+            feed(uc_log::stress::channelOf[p], fmt::format("LS|SYNC|{}|0", p));
+        }
+        if(announced) { feed(0, lost(9), "uc_log"); }
+        for(unsigned p = 0; p < uc_log::stress::numProducers; ++p) {
+            feed(0, fmt::format("LS|TOTAL|{}|0|50", p));
+        }
+        feed(0, "LS|QUIET|0");
+        feed(0, "LS|BOOT|1|6 producers|12 shapes");   // the next boot: the 9 must not land there
+        // the 9 are missing too: no record of producer 0 came behind them, the TOTAL line is what shows them (the
+        // summary counted only the holes between two records and so said fewer missing than were announced)
+        CHECKF(c.report().contains("missing 9 (announced "),
+               "the tail before TOTAL counts as missing: %s",
+               c.report().c_str());
+        if(announced) {
+            CHECKF(c.anomalies() == 0 && c.report().contains("accounted exactly 1"),
+                   "a loss announced right before TOTAL belongs to the boot: %s",
+                   c.report().c_str());
+        } else {
+            CHECKF(c.count(K::accounting) == 1,
+                   "a tail lost without a word is still caught: %s",
+                   c.report().c_str());
+        }
+    }
+}
+
+// 2c. a loss announced and then the reset: the record behind the announcement went with it, so no record shows the
+//     lost numbers and they cannot be counted missing. The report says how many of the announced are such, so missing
+//     plus those is the announced total.
+void lossAnnouncedBeforeAReset() {
+    uc_log::stress::Checker  c;
+    std::vector<std::string> keep;
+    keep.reserve(400);
+    auto feed = [&](unsigned ch, std::string m, std::string_view mod = "") {
+        keep.push_back(std::move(m));
+        c.row(row(ch, keep.back(), mod));
+    };
+    feed(0, "LS|BOOT|0|6 producers|12 shapes");
+    for(std::uint32_t s = 0; s < 20; ++s) {
+        for(unsigned p = 0; p < uc_log::stress::numProducers; ++p) {
+            if(p == 1 && s >= 10 && s < 13) { continue; }
+            if(p == 1 && s == 13) { feed(1, lost(3), "uc_log"); }
+            feed(uc_log::stress::channelOf[p], uc_log::stress::expectedText(p, 0, s));
+        }
+    }
+    feed(1, lost(7), "uc_log");   // producer 1's records 20..26 lost, then the reset took record 27
+    feed(0, "LS|BOOT|1|6 producers|12 shapes");
+    feed(0, uc_log::stress::expectedText(0, 1, 0));
+    CHECKF(c.anomalies() == 0, "nothing unannounced: %s", c.report().c_str());
+    CHECKF(c.report().contains("missing 3 (announced 10)")
+             && c.report().contains(
+               "behind a boot's last record (its next record went with the reset): 7"),
+           "missing 3 + 7 behind the last record = announced 10: %s",
+           c.report().c_str());
+}
+
+// 2d. tails at TOTAL across a quiet phase (the next flood numbers on): counted once; a producer none of whose records
+//     came is missing whole in a boot seen from its BOOT line, and unknown in a boot the files begin inside
+void tailsAtTotals() {
+    auto run = [](bool fromBoot) {
+        uc_log::stress::Checker  c;
+        std::vector<std::string> keep;
+        keep.reserve(400);
+        auto feed = [&](unsigned ch, std::string m, std::string_view mod = "") {
+            keep.push_back(std::move(m));
+            c.row(row(ch, keep.back(), mod));
+        };
+        if(fromBoot) { feed(0, "LS|BOOT|0|6 producers|12 shapes"); }
+        auto const silent = 4U;   // producer 4 sends nothing at all
+        auto       phase  = [&](std::uint32_t from, std::uint32_t to) {
+            for(std::uint32_t s = from; s < to; ++s) {
+                for(unsigned p = 0; p < uc_log::stress::numProducers; ++p) {
+                    if(p == silent || (p == 0 && s + 2 >= to)) {
+                        continue;
+                    }   // producer 0's last two lost
+                    feed(uc_log::stress::channelOf[p], uc_log::stress::expectedText(p, 0, s));
+                }
+            }
+            feed(uc_log::stress::channelOf[silent], lost(to - from));
+            feed(0, lost(2), "uc_log");
+            for(unsigned p = 0; p < uc_log::stress::numProducers; ++p) {
+                feed(0, fmt::format("LS|TOTAL|{}|0|{}", p, to));
+            }
+            feed(0, "LS|QUIET|0");
+        };
+        phase(0, 10);
+        phase(10, 20);
+        return c.report();
+    };
+    auto const whole = run(true);
+    CHECKF(whole.contains("missing 24 (announced"),
+           "2 + 2 tails of producer 0 and 20 of the silent producer, each counted once: %s",
+           whole.c_str());
+    CHECKF(!whole.contains("behind a boot's last record"),
+           "no announcement behind a last record without a reset: %s",
+           whole.c_str());
+    auto const inside = run(false);
+    CHECKF(inside.contains("missing 4 (announced"),
+           "a boot the files begin inside: the silent producer's records are unknown: %s",
+           inside.c_str());
+}
+
+// 2e. a hole the printer said (the printer before it was killed with more than its journal could hold): one a channel
+//     for each message, no more records than its bytes can be; any other hole is as unannounced as before
+void holeSaidByThePrinter() {
+    using K        = uc_log::stress::Checker::Kind;
+    auto const run = [](unsigned holes, unsigned records, std::vector<std::string> const& said) {
+        uc_log::stress::Checker  c;
+        std::vector<std::string> keep;
+        keep.reserve(400);
+        auto feed = [&](unsigned ch, std::string m) {
+            keep.push_back(std::move(m));
+            c.row(row(ch, keep.back()));
+        };
+        feed(0, "LS|BOOT|0|6 producers|12 shapes");
+        std::uint32_t s{};
+        feed(0, uc_log::stress::expectedText(0, 0, s));
+        for(unsigned hole = 0; hole != holes; ++hole) {
+            s += records + 1;
+            feed(0, uc_log::stress::expectedText(0, 0, s));
+        }
+        for(auto const& line : said) { c.status(line); }
+        return std::pair{c.count(K::unannounced), c.anomalies()};
+    };
+    auto const message = [](unsigned bytes) {
+        return fmt::format(
+          "2000-01-01T00:00:00.000Z [error] ⚠ the printer before this one ended without writing {} "
+          "bytes of the probe's stream it had received (it was killed)",
+          bytes);
+    };
+    using Counts = std::pair<std::size_t, std::size_t>;
+    CHECK(run(1, 10, {}) == Counts(1, 1), "a hole nobody said");
+    CHECK(run(1, 10, {message(70)}) == Counts(0, 0), "said, with room for its records");
+    CHECK(run(1, 10, {message(69)}) == Counts(1, 1), "said, but fewer bytes than its records are");
+    CHECK(run(2, 10, {message(7000)}) == Counts(1, 1), "one message is one hole of a channel");
+    CHECK(run(2, 10, {message(7000), message(7000)}) == Counts(0, 0), "two are two");
+    CHECK(run(1, 10, {message(7000), message(7000)}) == Counts(0, 0), "a hole is credited once");
 }
 
 // 3. one damaged frame in a stream of good ones: does the decoder hand out a VALID frame with other text? (no
@@ -389,7 +583,9 @@ void damagedFrames() {
                       0,
                       emptyCatalog(),
                       [](std::string_view) {},
-                      true);
+                      true,
+                      false,
+                      false);
         ++tries;
         std::string const wantNext
           = uc_log::stress::expectedText((p + 1) % uc_log::stress::numProducers, 0, t + 1);
@@ -435,6 +631,8 @@ void wrongKindRefused() {
                       0,
                       emptyCatalog(),
                       [&](std::string_view e) { errors.emplace_back(e); },
+                      false,
+                      false,
                       false);
         if(mine) {
             CHECKF(decoded == 50 && errors.empty(),
@@ -456,9 +654,13 @@ int main(int    argc,
     return uc_log::test::run(argc,
                              argv,
                              {
-                               {"wrongKindRefused", wrongKindRefused},
-                               {       "roundTrip",        roundTrip},
-                               {         "checker",          checker},
-                               {   "damagedFrames",    damagedFrames},
+                               {         "wrongKindRefused",          wrongKindRefused},
+                               {                "roundTrip",                 roundTrip},
+                               {                  "checker",                   checker},
+                               {       "lossBeforeTheTotal",        lossBeforeTheTotal},
+                               {"lossAnnouncedBeforeAReset", lossAnnouncedBeforeAReset},
+                               {            "tailsAtTotals",             tailsAtTotals},
+                               {     "holeSaidByThePrinter",      holeSaidByThePrinter},
+                               {            "damagedFrames",             damagedFrames},
     });
 }

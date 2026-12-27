@@ -7,10 +7,10 @@
 //
 // So they are blocked, in the thread that makes a StopSignals and every thread started after it (make it first in
 // main, before any other thread), and asked for: poll() takes one that is pending, without waiting. The main loop then
-// returns, and the reader's stop ends the session as for SIGINT before: the block disarmed, RTT stopped, the J-Link
-// closed, "the session ends ..." and "stopped jlink" said. A blocked signal is never delivered to a handler, so no
-// other handler (RTXUI's terminal restore re-raises SIGHUP, SIGINT and SIGTERM) ends the process before that; the
-// window, quit by the same request, restores the terminal on its way out.
+// returns, and the reader's stop ends the session as for SIGINT before: the block disarmed, RTT stopped, the probe
+// closed, "the session ends ..." and "stopped <the transport's name>" said (BasicRttReader::run). A blocked signal is
+// never delivered to a handler, so no other handler (RTXUI's terminal restore re-raises SIGHUP, SIGINT and SIGTERM)
+// ends the process before that; the window, quit by the same request, restores the terminal on its way out.
 //
 // A signal mask survives fork and exec: a program the printer starts (the build, printer/BuildRunner.cpp) unblocks
 // them between the two (unblockInChild()), or it would let Ctrl-C, a kill and its pty's hang-up go by and outlive the

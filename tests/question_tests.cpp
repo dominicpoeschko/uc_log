@@ -31,15 +31,20 @@ std::vector<std::string> texts(std::vector<Choice> const& choices) {
 
 void everyQuestionSaysWhat() {
     for(auto f = static_cast<unsigned>(Field::search);
-        f <= static_cast<unsigned>(Field::metricFilter);
+        f <= static_cast<unsigned>(Field::profileCores);
         ++f)
     {
-        auto const q = questionOf(static_cast<Field>(f), 3);
+        auto const q = questionOf(static_cast<Field>(f), 3, "J-Link");
         CHECK(!q.title.empty() && !q.about.empty() && !q.placeholder.empty(),
               fmt::format("question {}: a title, what it is about, a placeholder", f).c_str());
     }
-    CHECK(questionOf(Field::duplexPort, 3).title.contains("channel 3"), "a channel's port: which");
-    CHECK(questionOf(Field::watch).firstMarked && !questionOf(Field::probe).firstMarked,
+    CHECK(questionOf(Field::duplexPort, 3, "J-Link").title.contains("channel 3"),
+          "a channel's port: which");
+    CHECK(questionOf(Field::host, 0, "Kvasir probe").title.contains("The Kvasir probe over IP")
+            && !questionOf(Field::host, 0, "Kvasir probe").title.contains("J-Link"),
+          "the host: named as the transport names itself");
+    CHECK(questionOf(Field::watch, 0, "J-Link").firstMarked
+            && !questionOf(Field::probe, 0, "J-Link").firstMarked,
           "the watch's first match is marked (part of a name is no answer); a probe is typed");
 }
 
@@ -91,6 +96,49 @@ void probes() {
     CHECK(c[1].value == "123" && c[1].on && !c[0].on,
           "by its serial number, ticked by its nickname");
     CHECK(probeChoices({usb}, "")[0].on, "none named: any");
+    // what a probe backend finds (ProbeTransport::listProbes): one that answers a search, one on USB - each for its
+    // way, by its serial number as the probe's own page and --usb_probe write it
+    TargetPort::Probe kvasir;
+    kvasir.serialNumber = 0x5100'0001;
+    kvasir.product      = "Kvasir probe at 192.0.2.9";
+    kvasir.nickName     = "probe-51000001";
+    kvasir.kvasir       = true;
+    TargetPort::Probe plugged;
+    plugged.serialNumber = 0x0BAD'F00D;
+    plugged.product      = "Kvasir probe";
+    plugged.onUsb        = true;
+    plugged.kvasir       = true;
+    auto const found
+      = probeChoices({kvasir, plugged, ip}, "probe-51000001", true, ConnectBy::search);
+    CHECK_EQ(
+      texts(found),
+      (std::vector<std::string>{"any", "Kvasir probe at 192.0.2.9 51000001 \"probe-51000001\""}),
+      "a search: the Kvasir probe on the network, none on USB, no J-Link");
+    CHECK(found[1].value == "51000001" && found[1].on && found[1].detail == "on the network",
+          "by its serial number, ticked by its name");
+    CHECK(found[0].detail == "the only Kvasir probe that answers",
+          "any: the only one that answers");
+    auto const onUsb = probeChoices({kvasir, plugged, usb}, "0badf00d", true, ConnectBy::usb);
+    CHECK_EQ(texts(onUsb),
+             (std::vector<std::string>{"any", "Kvasir probe 0BADF00D"}),
+             "on USB: the Kvasir probe there, none on the network, no J-Link");
+    CHECK(onUsb[1].value == "0BADF00D" && onUsb[1].on && onUsb[1].detail == "on USB"
+            && onUsb[0].detail == "the only Kvasir probe on USB",
+          "by its serial number, however it was typed");
+    CHECK(probeChoices({}, "", true, ConnectBy::usb)[0].detail == "the only Kvasir probe on USB",
+          "none found: still the backend's words");
+    kvasir.product = "a probe of another name";
+    CHECK_EQ(probeChoices({kvasir}, "", true, ConnectBy::search).size(),
+             2U,
+             "known by its kind, not by its product's text");
+    CHECK(questionOf(Field::probe, 0, "Kvasir probe", true, ConnectBy::usb).title.contains("on USB")
+            && !questionOf(Field::probe, 0, "Kvasir probe", true, ConnectBy::search)
+                  .title.contains("on USB"),
+          "the question names the way");
+    CHECK(questionOf(Field::probe, 0, "Kvasir probe", true).title.contains("Kvasir probe")
+            && questionOf(Field::host, 0, "Kvasir probe", true).title.contains("Kvasir probe")
+            && questionOf(Field::probe, 0, "J-Link").title.contains("J-Link"),
+          "the backend's own words for the probe and the host");
 }
 
 // a tree of its own: dir/{a/, b.json, c.txt, .hidden/}

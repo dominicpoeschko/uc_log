@@ -74,6 +74,10 @@ bool App::mouse(::rtxui::Event::Mouse const& m) {
               delta);   // the table scrolls by itself, the plot stays the marked metric's
             return true;
         }
+        if(inPanel && panel_ == Tab::profile) {
+            scrollProfile(delta);   // the table of functions scrolls by itself
+            return true;
+        }
         if(inPanel && isPage(panel_)) { return false; }   // a page scrolls itself
         if(inPanel) {
             panelViews_[static_cast<std::size_t>(panel_)].scroll(IndexLines{panelLines()},

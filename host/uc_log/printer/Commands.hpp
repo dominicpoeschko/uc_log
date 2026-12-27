@@ -44,6 +44,7 @@ enum class Command : std::uint8_t {
     debugger,
     health,
     inspect,
+    profile,
     // the filter
     filter,
     hideLocation,
@@ -113,7 +114,8 @@ inline constexpr std::array commandTable{
               "debugger: the link, the core, the probe, the connection",        "5",
               0,  true                                                                                          },
   CommandInfo{          Command::health, "health: crash records, stacks, raise a panic",        "8",    0,  true},
-  CommandInfo{         Command::inspect,       "inspect: trace rings, watches, profile",        "9",    0,  true},
+  CommandInfo{         Command::inspect,                "inspect: trace rings, watches",        "9",    0,  true},
+  CommandInfo{         Command::profile,    "profile: where the cores spend their time",        "P",    0,  true},
   CommandInfo{          Command::filter,
               "filter: levels, channels, time, modules, locations",        "|",
               U'|',  true                                                                                       },

@@ -5,15 +5,15 @@
 //
 //   App          (here) the frame, the keys, the mouse and the commands (printer/Commands.hpp); its implementation by
 //                concern: App.cpp (sizes, a frame, notices), AppPanels.cpp, AppPages.cpp, AppHeads.cpp (the tabs'
-//                content and heads), AppDialog.cpp, AppQuestions.cpp, AppFilter.cpp, AppMetrics.cpp, AppCommands.cpp,
-//                AppKeys.cpp, AppMouse.cpp
+//                content and heads), AppDialog.cpp, AppQuestions.cpp, AppFilter.cpp, AppMetrics.cpp, AppProfile.cpp,
+//                AppCommands.cpp, AppKeys.cpp, AppMouse.cpp
 //   StatusLine   the badges (printer/StatusBadges.hpp); a click on one runs its command
 //   TabBar       the tabs (printer/Tabs.hpp); a click or its key picks one
 //   LogView      the log: its head, its lines (LogLines: plain elements, formatted only when what they show changed),
 //                its scrollbar
 //   Panel        a text panel: messages, build output, the marked line's details, help (printer/PanelText.hpp)
-//   FormPage     (Form.hpp) a page of boxes: filter, settings, debugger, metrics, health, inspect (a neutral PageForm
-//                fills it)
+//   FormPage     (Form.hpp) a page of boxes: filter, settings, debugger, metrics, health, inspect, profile (a neutral
+//                PageForm fills it)
 //   ModeLine     where the view stands, a notice, the key hints (a click runs one)
 //   Dialog       over the window, one at a time: the command palette, a combo box, a question (printer/Questions.hpp)
 //   ContextMenu  what a right click on a log row offers, where the mouse is
@@ -42,9 +42,11 @@
 #include "uc_log/printer/MetricView.hpp"
 #include "uc_log/printer/PageForm.hpp"
 #include "uc_log/printer/PrinterPages.hpp"
+#include "uc_log/printer/Profile.hpp"
 #include "uc_log/printer/Questions.hpp"
 #include "uc_log/printer/StatusBadges.hpp"
 #include "uc_log/printer/Tabs.hpp"
+#include "uc_log/printer/TargetOp.hpp"
 #include "uc_log/printer/WindowActions.hpp"
 #include "uc_log/printer/rtx/ContextMenu.hpp"
 #include "uc_log/printer/rtx/Dialog.hpp"
@@ -157,12 +159,14 @@ public:
                                                      : std::nullopt;
     }
 
-    /// The connection the printer was started with (--host / --probe): the debugger page's first choice.
-    void setConnection(std::string const& host,
-                       std::string const& probe) {
-        pages_.debugger.usb   = host.empty();
-        pages_.debugger.host  = host;
-        pages_.debugger.probe = probe;
+    /// The connection the printer was started with (--host, --probe, --usb_probe, and whether --backend probe): the
+    /// debugger page's first choice.
+    void setConnection(TargetPort::ConnectionSettings const& settings,
+                       bool                                  probeBackend) {
+        pages_.debugger.by     = settings.by;
+        pages_.debugger.kvasir = probeBackend;
+        pages_.debugger.host   = settings.host;
+        pages_.debugger.probe  = settings.probe;
     }
 
     bool OnEvent(::rtxui::Event event) override;
@@ -229,7 +233,8 @@ private:
     };
 
     /// What the pages chose, kept while the window runs: the debugger's connection, the health page's panic cause,
-    /// the trace page's columns, the inspect page shown, the marked metric (by what it is) and its range.
+    /// the trace page's columns, the inspect page shown, the marked metric (by what it is) and its range, what the
+    /// profile page samples and shows.
     struct PageChoices {
         DebuggerChoice            debugger;
         HealthChoice              health;
@@ -244,6 +249,12 @@ private:
         std::string           metricFilter;    // the words a metric of the table holds
         std::set<std::string> foldedScopes;    // the table's scopes shown as one row
         bool                  probesAsked{false};   // the debugger page listed the probes once
+        // the profile page: what the next start samples, the result's view shown, the table's first row shown and
+        // how many rows the last fill showed (PgUp, PgDn)
+        target_op::ProfileStart profileRequest{.cores = 0, .duration = profileTimeFirst};
+        std::size_t             profileView{0};
+        std::size_t             profileTop{0};
+        std::size_t             profileRows{0};
     };
 
     // ---- the window: its parts' sizes, the open tab (App.cpp, AppPanels.cpp)
@@ -315,6 +326,13 @@ private:
     bool                      metricsKey(::rtxui::Event::Keyboard const& k);
     void                      moveMetric(long step);   // the mark, `step` metrics on in the table
     void                      scrollMetrics(long rows);   // the table's rows, the mark where it is
+
+    // ---- AppProfile.cpp
+    [[nodiscard]] Page
+    profilePage();   // what to sample, the running profile, the last result's table
+    [[nodiscard]] std::string profileWhat() const;   // the head's: "sampling", "12 functions"
+    bool                      profileKey(::rtxui::Event::Keyboard const& k);
+    void                      scrollProfile(long rows);   // the table's rows
 
     // ---- AppFilter.cpp
     [[nodiscard]] FilterSources            filterSources() const;

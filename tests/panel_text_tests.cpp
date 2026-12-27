@@ -104,6 +104,13 @@ void badgeCommands() {
         if(b.text == "build ✘") { build = b.command == Command::buildOutput; }
     }
     CHECK(errors && build, "the errors open the messages, a failed build its output");
+    // a log decoded with the kept files of the build that runs: no all's well, no mismatch either
+    facts.firmware     = control::FirmwareState::earlier;
+    auto const  badges = statusBadges(facts);
+    auto const* found  = &badges.back();
+    CHECK(found->text == "FW ✘ REBUILT" && found->tone == Tone::warn
+            && found->command == Command::messages,
+          "a tree built anew under the printer: warned of, the messages say more");
 }
 
 void cutPadWrap() {

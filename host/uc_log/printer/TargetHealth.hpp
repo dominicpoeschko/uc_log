@@ -13,9 +13,13 @@
 //   address. Only while the printer waits for the block or holds the gate: a firmware's own fault halt in a session
 //   (its bkpt) is the crash capture's. Undone by the printer's reset.
 // - stall: register words the chip package names (the RP2350's QMI left busy by its boot ROM). Undone by the
-//   package's register writes; so does any failed download before the next attempt (JLinkRttReader::prepareRetry).
+//   package's register writes; so does any failed download before the next attempt (BasicRttReader::prepareRetry).
 // At most maxRecoveries in a row of each kind; a session that reads the log sets the counts back. Every recovery is
 // said as an error, so the next boot's report of the printer's reset is not taken for the target's own.
+//
+// Told to leave a stuck target as it is (--leave_stuck), every check looks and says what it found all the same - once,
+// until the log is read again -, and answers Action::none: no caller has to know of it. A download that was asked for
+// recovers a stalled target even so (recoverStalledFlash, recoverBeforeRetry): it resets the target anyway.
 
 #include "jlink/JLink.hpp"
 #include "uc_log/detail/Lifetimebound.hpp"
@@ -79,19 +83,21 @@ public:
 
     /// The chip package's signatures, fixed for the checker's life. `stallFirstStep`: for tests of the stall ladder on a
     /// board - a stall starts at that step (1..maxRecoveries) instead of 1, so the later steps run without a stall that
-    /// outlasts the earlier ones.
+    /// outlasts the earlier ones. `leaveStuck`: what is found is said, and nothing is done about it (above).
     TargetHealth(MessageF error                UC_LOG_LIFETIMEBOUND,
                  MessageF tool                 UC_LOG_LIFETIMEBOUND,
                  std::optional<ParkSignature>  park,
                  std::optional<StallSignature> stall,
-                 int                           stallFirstStep)
+                 int                           stallFirstStep,
+                 bool                          leaveStuck)
       : error_{std::move(error)}
       , tool_{std::move(tool)}
       , parkSign{std::move(park)}
       , stallSign{std::move(stall)}
       , firstStallStep{std::clamp(stallFirstStep,
                                   1,
-                                  maxRecoveries)} {}
+                                  maxRecoveries)}
+      , leavesStuck{leaveStuck} {}
 
     /// A wait begins (for the control block, or behind the gate): the park check may say once why it does not act.
     void beginWait() { parkWordTold_ = false; }
@@ -101,6 +107,7 @@ public:
         parkRecoveries_  = 0;
         stallRecoveries_ = 0;
         givenUpTold_     = false;
+        left_.fill(false);
     }
 
     /// While waiting for the control block or behind the closed gate, quiet since `since`. `haltRequested`: a client
@@ -169,8 +176,26 @@ private:
     // a series over 0.5 s, a read each 50 ms: few probe accesses while a boot ROM may run (fast SSI polling can wedge
     // the RP2040's ROM). The words read have no read side
     // effects (RP2040 SSI CTRLR0/SSIENR RW, TXFLR/RXFLR/SR RO: datasheet 4.10.13, Tables 603-614; RP2350 QMI DIRECT_CSR)
-    static constexpr int  seriesReads = 10;
-    static constexpr auto seriesGap   = std::chrono::milliseconds{50};
+    // IPSR's number of the NMI (Armv8-M ARM B3.9, Armv6-M ARM B1.5.2)
+    static constexpr std::uint32_t nmiException = 2;
+    static constexpr int           seriesReads  = 10;
+    static constexpr auto          seriesGap    = std::chrono::milliseconds{50};
+
+    // What a stuck target shows, each found, said and left by itself (leavesStuck).
+    enum class Sign : std::uint8_t { park, lockup, faultHalt, stall };
+
+    static constexpr std::string_view leftAsItIs{": left as it is (--leave_stuck)"};
+
+    // Found, said and left as it is since the log was read last: not looked for again - its series of reads would keep
+    // the reader from its requests for half a second a look.
+    [[nodiscard]] bool left(Sign sign) const { return left_[static_cast<std::size_t>(sign)]; }
+
+    // leavesStuck: `found` is all there is to say, once.
+    void leave(Sign               sign,
+               std::string const& found) {
+        left_[static_cast<std::size_t>(sign)] = true;
+        error_(fmt::format("{}{}", found, leftAsItIs));
+    }
 
     static long long msSince(Clock::time_point since) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - since).count();
@@ -190,7 +215,7 @@ private:
     bool parked(Transport&        jlink,
                 Clock::time_point since) {
         auto const& signature = parkSignature();
-        if(!signature || parkRecoveries_ >= maxRecoveries) { return false; }
+        if(!signature || parkRecoveries_ >= maxRecoveries || left(Sign::park)) { return false; }
         auto const word = tryReadWord(jlink, signature->address);
         if(!word || (*word & signature->mask) != signature->value) { return false; }
         std::string where;
@@ -212,18 +237,24 @@ private:
             }
             where = fmt::format(", the core asleep as in the park loop at {:#x}", *signature->pc);
         }
+        auto const found = fmt::format(
+          "the target is parked in its boot ROM (as a debugger's recovery after a "
+          "reboot under an open session leaves it; {:#010x} & {:#x} == {:#x}{}, "
+          "nothing to read for {} ms)",
+          signature->address,
+          signature->mask,
+          signature->value,
+          where,
+          msSince(since));
+        if(leavesStuck) {
+            leave(Sign::park, found);
+            return false;
+        }
         ++parkRecoveries_;
         error_(
-          fmt::format("J-Link parked the target in its boot ROM (the DLL's recovery after a reboot "
-                      "under an open "
-                      "session; {:#010x} & {:#x} == {:#x}{}, nothing to read for {} ms): resetting "
-                      "it ({} of {}) - "
-                      "the next boot reports the printer's reset, not the reboot the target made",
-                      signature->address,
-                      signature->mask,
-                      signature->value,
-                      where,
-                      msSince(since),
+          fmt::format("{}: resetting it ({} of {}) - the next boot reports the printer's "
+                      "reset, not the reboot the target made",
+                      found,
                       parkRecoveries_,
                       maxRecoveries));
         return true;
@@ -248,15 +279,28 @@ private:
 
     Action lockup(Transport&        jlink,
                   Clock::time_point quietSince) {
-        if(!lockedUp(jlink)) { return Action::none; }
+        if(left(Sign::lockup) || !lockedUp(jlink)) { return Action::none; }
+        return resetOrLeave(
+          Sign::lockup,
+          fmt::format("the target's core is in lockup (DHCSR.S_LOCKUP, or halted at the lockup "
+                      "address: a fault it could not take, e.g. in its boot ROM), nothing to read "
+                      "for {} ms",
+                      msSince(quietSince)));
+    }
+
+    // A lockup or a halt in a fault handler was `found`: the printer's reset, as long as the streak of them allows it.
+    Action resetOrLeave(Sign               sign,
+                        std::string const& found) {
+        if(leavesStuck) {
+            leave(sign, found);
+            return Action::none;
+        }
         bool const recover = stallRecoveries_ < maxRecoveries;
         if(!recover && givenUpTold_) { return Action::none; }
         givenUpTold_ = !recover;
         error_(fmt::format(
-          "the target's core is in lockup (DHCSR.S_LOCKUP, or halted at the lockup address: a "
-          "fault "
-          "it could not take, e.g. in its boot ROM), nothing to read for {} ms{}",
-          msSince(quietSince),
+          "{}{}",
+          found,
           recover ? fmt::format(": resetting it ({} of {})", stallRecoveries_ + 1, maxRecoveries)
                   : std::string{": reset too often in a row - tried again in 30 s"}));
         if(!recover) { return Action::none; }
@@ -265,9 +309,13 @@ private:
     }
 
     // Halted in a fault handler: IPSR (xPSR 8:0) is HardFault (3) .. SecureFault (7) - Armv8-M ARM D1.2.120, Armv6-M
-    // ARM B1.4.2 (3 only there). Counted with the lockups (one streak of printer resets).
+    // ARM B1.4.2 (3 only there) - or in the NMI handler (2): the RP2350 boot ROM's NMI vector is the BKPT its HardFault
+    // vector is, and an RCP fault in its boot path is an NMI (RP2350 datasheet 3.6.3); with halting debug enabled the
+    // BKPT halts the core (Armv8-M ARM B13.4.4 RNXTW), and nothing takes it out of there. Counted with the
+    // lockups (one streak of printer resets).
     Action faultHalt(Transport&        jlink,
                      Clock::time_point since) {
+        if(left(Sign::faultHalt)) { return Action::none; }
         std::uint32_t pc{};
         std::uint32_t exception{};
         try {
@@ -275,23 +323,20 @@ private:
             exception = jlink.readRegister(Transport::CoreRegister::xpsr) & 0x1FFU;
             pc        = jlink.readRegister(Transport::CoreRegister::pc);
         } catch(std::exception const&) { return Action::none; }
-        if(exception < 3 || exception > 7) { return Action::none; }
-        bool const recover = stallRecoveries_ < maxRecoveries;
-        if(!recover && givenUpTold_) { return Action::none; }
-        givenUpTold_ = !recover;
-        error_(fmt::format(
-          "the target's core is halted in a fault handler (exception {}, pc {:#010x}) with nothing "
-          "to "
-          "read for {} ms - nobody asked for the halt (the J-Link DLL's connect halts a core in "
-          "lockup){}",
-          exception,
-          pc,
-          msSince(since),
-          recover ? fmt::format(": resetting it ({} of {})", stallRecoveries_ + 1, maxRecoveries)
-                  : std::string{": reset too often in a row - tried again in 30 s"}));
-        if(!recover) { return Action::none; }
-        ++stallRecoveries_;
-        return Action::printerReset;
+        if(exception < nmiException || exception > 7) { return Action::none; }
+        return resetOrLeave(
+          Sign::faultHalt,
+          fmt::format(
+            "the target's core is halted in {} (exception {}, pc {:#010x}) with nothing to read "
+            "for {} ms - nobody asked for the halt ({})",
+            exception == nmiException ? "its NMI handler" : "a fault handler",
+            exception,
+            pc,
+            msSince(since),
+            exception == nmiException
+              ? "a BKPT reached in the NMI handler halts a core whose halting debug is on, e.g. a "
+                "boot ROM's NMI after a fault in its boot path"
+              : "a debugger's connect that halts a core in lockup leaves it there"));
     }
 
     // every condition on every read of the series (a busy flag that is set now and then in normal running is no stall)
@@ -311,12 +356,7 @@ private:
     Action stallCheck(Transport&        jlink,
                       Clock::time_point quietSince) {
         auto const& signature = stallSignature();
-        if(!signature || !stalled(jlink, *signature)) { return Action::none; }
-        // A ladder, counted across sessions and connections (only logRead() sets it back): the package's recovery, a
-        // SYSRESETREQ in this session, the reset line, then a power cycle asked for; after stallLadderPause it starts
-        // again.
-        stallRecoveries_    = std::max(stallRecoveries_, firstStallStep - 1);
-        bool const  recover = !signature->recovery.empty() && stallRecoveries_ < maxRecoveries;
+        if(!signature || left(Sign::stall) || !stalled(jlink, *signature)) { return Action::none; }
         std::string words;
         for(auto const& c : signature->conditions) {
             words += fmt::format("{}{:#010x} & {:#x} == {:#x}",
@@ -325,13 +365,24 @@ private:
                                  c.mask,
                                  c.value);
         }
-        error_(fmt::format(
+        auto const found = fmt::format(
           "the target is stalled: {} on every read for {} ms, and no log for {} s (the chip "
-          "package's sign of a stall, "
-          "e.g. its boot ROM waiting on the flash interface){}",
+          "package's sign of a stall, e.g. its boot ROM waiting on the flash interface)",
           words,
           seriesReads * seriesGap.count(),
-          msSince(quietSince) / 1000,
+          msSince(quietSince) / 1000);
+        if(leavesStuck) {
+            leave(Sign::stall, found);
+            return Action::none;
+        }
+        // A ladder, counted across sessions and connections (only logRead() sets it back): the package's recovery, a
+        // SYSRESETREQ in this session, the reset line, then a power cycle asked for; after stallLadderPause it starts
+        // again.
+        stallRecoveries_   = std::max(stallRecoveries_, firstStallStep - 1);
+        bool const recover = !signature->recovery.empty() && stallRecoveries_ < maxRecoveries;
+        error_(fmt::format(
+          "{}{}",
+          found,
           recover
             ? fmt::format(": {} ({} of {})",
                           stallSteps[static_cast<std::size_t>(stallRecoveries_)],
@@ -386,6 +437,7 @@ private:
     std::optional<ParkSignature> const  parkSign;
     std::optional<StallSignature> const stallSign;
     int const                           firstStallStep;
+    bool const                          leavesStuck;
     // the reader thread's
     int               parkRecoveries_{};
     int               stallRecoveries_{};   // lockups and stalls, in a row
@@ -393,6 +445,8 @@ private:
     int               flashRecoveries_{};   // for the flash in hand
     bool              parkWordTold_{};
     bool              givenUpTold_{};
+    // by Sign: found, said and left as it is since the log was read last
+    std::array<bool, 4> left_{};
 };
 
 }   // namespace uc_log::printer

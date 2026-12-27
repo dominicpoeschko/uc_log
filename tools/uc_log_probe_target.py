@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""uc_log_probe_target: flash or reset a firmware target whose board is on a Kvasir debug probe - through the printer
+that serves the target when one answers (its log goes on, nothing is attached a second time), else with
+uc_log_probe_tool. What a firmware tree's flash_<target> and reset targets run.
+
+    uc_log_probe_target.py flash --log-dir <tree>/rtt_log/<target> --tool <uc_log_probe_tool>
+                                 --args-file <tree>/<target>.printer_args
+    uc_log_probe_target.py reset [--line] --log-root <tree>/rtt_log --tool <uc_log_probe_tool>
+                                 --args-file <tree>/<target>.printer_args
+
+flash: the printer of that log directory. reset: any printer of the tree (a directory under --log-root) that sits on
+the probe the argument file names - a tree may hold images for a second board on another probe. More options for the
+tool go behind `--`.
+
+A printer is used only on the probe the argument file names (uc_log_printer_probe.py: its argv against the file). A
+tree pointed at another probe while the target's printer still runs on the old one: flash stops with exit 1 and says
+which printer - through it the image would land on the old probe's board, with the tool beside it the printer would
+decode another board's log with this image's strings. Where the arguments do not tell (one of them takes whichever
+probe is there), the printer is used.
+
+Exit codes: uc_log_probe_tool's (0 done, 1 not done, 2 the command line, 3 no probe); through a printer 0, or 1 with
+the printer's reason.
+"""
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+from uc_log_client import ControlError, alive, control_socket_path, req_flash, req_reset, request
+from uc_log_printer_probe import OTHER, Where, compare, printer_argv, where, where_of_file
+
+# how long a printer is given: a download with its retries, a reset with the boot behind it (kvasir_bench's)
+FLASH_TIMEOUT = 150.0
+RESET_TIMEOUT = 40.0
+
+
+def serving(log_dir: Path) -> Path | None:
+    """The control socket of the printer that serves `log_dir`, when one answers there."""
+    control = control_socket_path(log_dir)
+    try:
+        return control if alive(control) else None
+    except ControlError:
+        return None  # what answers there is no printer
+
+
+def on_another_probe(control: Path, mine: Where) -> tuple[int, Where] | None:
+    """(pid, its probe) when the printer behind `control` sits on another probe than `mine`, as far as the arguments
+    of both tell; None when it is that probe, or they do not tell."""
+    found = printer_argv(control)
+    if found is None:
+        return None
+    pid, argv = found
+    theirs = where(argv)
+    return (pid, theirs) if compare(mine, theirs) == OTHER else None
+
+
+def printer_of_tree(log_root: Path, mine: Where) -> tuple[Path, Path] | None:
+    """(log directory, control socket) of a printer that answers under `log_root` and sits on the probe `mine`: a
+    printer of this tree on another probe has another board."""
+    if not log_root.is_dir():
+        return None
+    for log_dir in sorted(p for p in log_root.iterdir() if p.is_dir()):
+        control = serving(log_dir)
+        if control is None:
+            continue
+        other = on_another_probe(control, mine)
+        if other is None:
+            return log_dir, control
+        print(f"printer {other[0]} of {log_dir} sits on {other[1].text}, not on {mine.text}: not asked",
+              file=sys.stderr)
+    return None
+
+
+def through_printer(control: Path, req: dict, timeout: float, what: str, log_dir: Path) -> int:
+    try:
+        request(control, req, timeout=timeout)
+    except (ControlError, OSError) as e:
+        print(f"not {what} through the printer of {log_dir}: {e}",
+              file=sys.stderr)
+        return 1
+    print(f"{what} through the printer of {log_dir}; its log goes on")
+    return 0
+
+
+def run_tool(tool: str, command: str, args_file: str, more: list[str]) -> int:
+    try:
+        return subprocess.run([tool, command, "--args_file", args_file, *more]).returncode
+    except OSError as e:
+        print(f"{tool}: {e}", file=sys.stderr)
+        return 3
+
+
+def main(argv: list[str]) -> int:
+    more: list[str] = []
+    if "--" in argv:
+        at = argv.index("--")
+        argv, more = argv[:at], argv[at + 1:]
+    parser = argparse.ArgumentParser(prog="uc_log_probe_target.py", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=["flash", "reset"])
+    parser.add_argument("--log-dir", type=Path,
+                        help="flash: the target's log directory")
+    parser.add_argument("--log-root", type=Path,
+                        help="reset: the tree's rtt_log")
+    parser.add_argument("--tool", required=True, help="uc_log_probe_tool")
+    parser.add_argument("--args-file", required=True,
+                        help="the target's <target>.printer_args")
+    parser.add_argument("--line", action="store_true",
+                        help="reset: through the reset line")
+    args = parser.parse_args(argv)
+
+    try:
+        mine = where_of_file(Path(args.args_file))
+    except OSError as e:
+        print(f"{args.args_file}: {e.strerror}", file=sys.stderr)
+        return 2
+
+    if args.command == "flash":
+        if args.log_dir is None:
+            parser.error("flash: --log-dir")
+        control = serving(args.log_dir)
+        if control is not None:
+            other = on_another_probe(control, mine)
+            if other is not None:
+                print(f"not flashed: the printer of {args.log_dir} (pid {other[0]}) sits on {other[1].text}, "
+                      f"{Path(args.args_file).name} names {mine.text} - through that printer the image would go to "
+                      f"the board on ITS probe. Stop it (its window, or SIGINT to {other[0]}) and flash again",
+                      file=sys.stderr)
+                return 1
+            return through_printer(control, req_flash(), FLASH_TIMEOUT, "flashed", args.log_dir)
+        return run_tool(args.tool, "flash", args.args_file, more)
+
+    found = None
+    if args.log_dir is not None:
+        control = serving(args.log_dir)
+        if control is not None and on_another_probe(control, mine) is None:
+            found = (args.log_dir, control)
+    if found is None and args.log_root is not None:
+        found = printer_of_tree(args.log_root, mine)
+    if found is not None:
+        return through_printer(found[1], req_reset(line=args.line), RESET_TIMEOUT,
+                               "reset through the reset line" if args.line else "reset", found[0])
+    return run_tool(args.tool, "reset", args.args_file, (["--line"] if args.line else []) + more)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

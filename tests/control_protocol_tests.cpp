@@ -1,12 +1,20 @@
 #include "ControlProtocolFixture.hpp"
 #include "RecordsControlFixture.hpp"
 #include "support/Check.hpp"
+#include "support/FakeTargetPort.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -50,6 +58,338 @@ ctl::Answer askNamed(std::string_view name) { return ask(request(name)); }
 std::string errorOf(ctl::Answer const& a) {
     auto const* e = as<ctl::Error>(a);
     return e != nullptr ? e->error : std::string{};
+}
+
+// A request of the transcript against `fake`, which the caller keeps to look at afterwards.
+ctl::Answer askOn(fx::FakeTarget&              fake,
+                  std::string_view             name,
+                  std::function<bool()> const& cancelled = {},
+                  std::atomic<bool> const*     stop      = nullptr) {
+    auto const parsed = ctl::parseRequest(request(name));
+    if(auto const* e = std::get_if<ctl::Error>(&parsed)) { return *e; }
+    auto target = fake.target();
+    target.stop = stop;
+    return uc_log::printer::controlAnswer(std::get<ctl::Request>(parsed), target, cancelled);
+}
+
+using Counts = std::vector<std::pair<std::uint32_t, std::uint64_t>>;
+
+Counts countsOf(ctl::SampleCore const& core) {
+    Counts out;
+    for(auto const& c : core.counts) { out.emplace_back(c.pc, c.count); }
+    return out;
+}
+
+// The control answers' samples of the program counter: what the answer is made of, and what ends a profile that does
+// not end by itself.
+void samples() {
+    using namespace std::chrono_literals;
+    using Ends = fx::FakeTarget::ProfileEnds;
+    {
+        fx::FakeTarget fake;
+        auto const     answer = askOn(fake, "sample");
+        auto const*    s      = as<ctl::SampleAnswer>(answer);
+        CHECK(s != nullptr && s->unixUs == fx::FakeTarget::unixMicros && s->lasted == 20ms
+                && s->cores.size() == 1,
+              "sample: one core, for the time asked, with the time it ended");
+        if(s != nullptr && s->cores.size() == 1) {
+            auto const& core = s->cores[0];
+            CHECK(core.core == 0 && core.samples == 1100 && core.none == 100 && core.uncounted == 0
+                    && core.counted == 1000 && core.failed == 0 && core.addresses == 4,
+                  "the core's totals: samples are none, uncounted and counted together");
+            CHECK((countsOf(core)
+                   == Counts{
+                     {0x1000'0200, 500},
+                     {0x1000'0100, 300},
+                     {0x1000'0300, 100},
+                     {0x1000'0400, 100}
+            }),
+                  "the most sampled address first, equal ones by address");
+        }
+        CHECK(fake.profileStarts == 1 && fake.profileStops == 0 && !fake.profile,
+              "a profile that ends by itself is not stopped");
+    }
+    {
+        auto const  answer = askNamed("sample_top");
+        auto const* s      = as<ctl::SampleAnswer>(answer);
+        CHECK(s != nullptr && s->cores.size() == 1 && s->cores[0].counts.size() == 2
+                && s->cores[0].addresses == 4 && s->cores[0].counted == 1000
+                && s->cores[0].counts[1].pc == 0x1000'0100,
+              "top: the list is cut, what is counted is not");
+    }
+    {
+        auto const  answer = askNamed("sample_two_cores");
+        auto const* s      = as<ctl::SampleAnswer>(answer);
+        CHECK(s != nullptr && s->lasted == 50ms && s->cores.size() == 2 && s->cores[0].core == 0
+                && s->cores[1].core == 1 && s->cores[1].counts.size() == 4
+                && s->cores[1].counts[0].pc == 0x1000'1200,
+              "two cores: each its own counts, the lowest first whatever the request's order");
+    }
+    {
+        auto const  answer = ask(R"({"cmd":"sample","cores":[1,1],"duration_ms":20})");
+        auto const* s      = as<ctl::SampleAnswer>(answer);
+        CHECK(s != nullptr && s->cores.size() == 1 && s->cores[0].core == 1,
+              "a core named twice is that core, once");
+    }
+    {   // more addresses than an answer lists: its cores share the room, the most sampled stay
+        fx::FakeTarget fake;
+        fake.profileMoreAddresses = static_cast<std::uint32_t>(ctl::maxSampleCounts);
+        auto const  one           = askOn(fake, "sample");
+        auto const* s             = as<ctl::SampleAnswer>(one);
+        CHECK(s != nullptr && s->cores.size() == 1
+                && s->cores[0].counts.size() == ctl::maxSampleCounts
+                && s->cores[0].addresses == ctl::maxSampleCounts + 4
+                && s->cores[0].counts[3].pc == 0x1000'0400 && s->cores[0].counts[4].count == 1,
+              "one core: as many addresses as an answer lists, all of them counted in `addresses`");
+        auto const  two = askOn(fake, "sample_two_cores");
+        auto const* t   = as<ctl::SampleAnswer>(two);
+        CHECK(t != nullptr && t->cores.size() == 2
+                && t->cores[0].counts.size() == ctl::maxSampleCounts / 2
+                && t->cores[1].counts.size() == ctl::maxSampleCounts / 2
+                && t->cores[1].counts[0].pc == 0x1000'1200,
+              "two cores: half the room each");
+        auto const  top = askOn(fake, "sample_top");
+        auto const* u   = as<ctl::SampleAnswer>(top);
+        CHECK(u != nullptr && u->cores.size() == 1 && u->cores[0].counts.size() == 2,
+              "a top below the room is the cut");
+        // (ControlServer.hpp holds its queue for a client to this bound)
+        CHECK(ctl::toLine(one).size() <= (ctl::maxSampleCounts * 47) + 4096,
+              "and the longest of them is a line within what the server's queue is sized for");
+    }
+    {
+        fx::FakeTarget fake;
+        CHECK(errorOf(askOn(fake, "sample_no_time")) == "sample: duration_ms is 1 to 600000",
+              "no time to sample");
+        CHECK(errorOf(askOn(fake, "sample_too_long")) == "sample: duration_ms is 1 to 600000",
+              "more than ten minutes");
+        CHECK(errorOf(askOn(fake, "sample_no_such_core")) == "sample: a core is 0 to 7",
+              "a core no chip has");
+        CHECK(fake.profileStarts == 0, "a refused request never reaches the target");
+    }
+    {   // the fake's clock steps a millisecond a look: 20 ms and the grace behind them, then the stop
+        fx::FakeTarget fake;
+        fake.profileEnds   = Ends::whenStopped;
+        auto const  answer = askOn(fake, "sample");
+        auto const* s      = as<ctl::SampleAnswer>(answer);
+        CHECK(s != nullptr && s->cores.size() == 1 && fake.profileStops == 1,
+              "a profile that outlives its time is stopped, and what it had is the answer");
+        CHECK(fake.profilePolls > 3000 && fake.profilePolls < 3100,
+              "after its time and the time it has to end by itself");
+    }
+    {
+        fx::FakeTarget fake;
+        fake.profileEnds = Ends::never;
+        CHECK(errorOf(askOn(fake, "sample")) == "sample: the profile did not end"
+                && fake.profileStops == 1,
+              "one that does not end when stopped either: said, the request does not hang");
+    }
+    {
+        fx::FakeTarget fake;
+        fake.profileEnds = Ends::withItsSession;
+        CHECK(errorOf(askOn(fake, "sample")).contains("ended with the connection it ran on")
+                && fake.profileStops == 0,
+              "a profile that is gone (the session it ran on ended): said");
+    }
+    {
+        fx::FakeTarget fake;
+        fake.profileEnds  = Ends::whenStopped;
+        auto const answer = askOn(fake, "sample", [&] { return fake.profilePolls >= 3; });
+        CHECK(as<ctl::SampleAnswer>(answer) != nullptr && fake.profileStops == 1
+                && fake.profilePolls == 4,
+              "a client that is gone: the profile is stopped at once");
+    }
+    {
+        fx::FakeTarget          fake;
+        std::atomic<bool> const stop{true};
+        fake.profileEnds  = Ends::whenStopped;
+        auto const answer = askOn(fake, "sample", {}, &stop);
+        CHECK(as<ctl::SampleAnswer>(answer) != nullptr && fake.profileStops == 1
+                && fake.profilePolls == 2,
+              "a printer that stops: the same");
+    }
+    {   // a target that stops answering under a profile: the profile is not left running for nobody
+        std::vector<std::string>     asked;
+        uc_log::test::FakeTargetPort port{[&](std::span<uc_log::printer::TargetOp const> ops)
+                                            -> uc_log::printer::TargetPort::Result {
+            asked.push_back(uc_log::printer::describe(ops.front()));
+            if(std::holds_alternative<uc_log::printer::target_op::ProfilePoll>(ops.front())) {
+                return std::unexpected{std::string{"timed out: is the target connected?"}};
+            }
+            return std::vector<std::vector<std::byte>>{{}};
+        }};
+        auto const                   parsed = ctl::parseRequest(request("sample"));
+        CHECK(
+          errorOf(uc_log::printer::controlAnswer(std::get<ctl::Request>(parsed),
+                                                 uc_log::printer::ControlTarget{.target = &port}))
+            == "timed out: is the target connected?",
+          "a look at the profile that fails: its words are the answer");
+        CHECK(asked.size() == 3 && asked[0].contains("profile") && asked[2].contains("stop"),
+              "and the profile is stopped behind it");
+    }
+    {   // what a transport says against the start is the answer
+        uc_log::test::FakeTargetPort port{
+          [](std::span<uc_log::printer::TargetOp const>) -> uc_log::printer::TargetPort::Result {
+              return std::unexpected{std::string{"DEMCR.TRCENA is clear"}};
+          }};
+        auto const parsed = ctl::parseRequest(request("sample"));
+        CHECK(
+          errorOf(uc_log::printer::controlAnswer(std::get<ctl::Request>(parsed),
+                                                 uc_log::printer::ControlTarget{.target = &port}))
+            == "DEMCR.TRCENA is clear",
+          "a start the transport refuses: its words");
+    }
+}
+
+// A transport that waits by itself (TargetPort::waitsByItself): what a wait asks of it. The value is 5 until the
+// slice `changesAt`, 9 from there on; a slice that does not meet its condition takes all its time.
+struct WaitingTransport {
+    using Wait = uc_log::printer::target_op::Wait;
+    std::vector<Wait> asked{};
+    std::int64_t      now{};   // µs
+    std::uint64_t     value{5};
+    std::size_t       changesAt{~std::size_t{}};
+    std::string       refuses{};
+    bool              garbage{};
+
+    uc_log::test::FakeTargetPort port{[this](std::span<uc_log::printer::TargetOp const> ops)
+                                        -> uc_log::printer::TargetPort::Result {
+        namespace to = uc_log::printer::target_op;
+        if(!refuses.empty()) { return std::unexpected{refuses}; }
+        auto const& wait = std::get<Wait>(ops.front());
+        asked.push_back(wait);
+        auto const first = value & wait.mask;
+        if(asked.size() == changesAt) { value = 9; }
+        auto const last = value & wait.mask;
+        auto const than = wait.value & wait.mask;
+        bool const met  = [&] {
+            switch(wait.what) {
+            case to::WaitFor::changed:  return last != first;
+            case to::WaitFor::equal:    return last == than;
+            case to::WaitFor::notEqual: return last != than;
+            case to::WaitFor::below:    return last < than;
+            case to::WaitFor::above:    return last > than;
+            }
+            return false;
+        }();
+        if(!met) {
+            now += std::chrono::duration_cast<std::chrono::microseconds>(wait.most).count();
+        }
+        if(garbage) { return std::vector<std::vector<std::byte>>{{std::byte{1}}}; }
+        return std::vector<std::vector<std::byte>>{
+          to::waitedBytes(to::Waited{.met = met, .first = first, .last = last})};
+    }};
+
+    WaitingTransport() { port.waits = true; }
+
+    ctl::Answer ask(std::string_view             rest,
+                    std::function<bool()> const& cancelled = {},
+                    std::atomic<bool> const*     stop      = nullptr) {
+        auto const line   = std::string{R"({"cmd":"wait","piece":{"address":536870912,"size":4},)"}
+                          + std::string{rest} + "}";
+        auto const parsed = ctl::parseRequest(line);
+        if(auto const* e = std::get_if<ctl::Error>(&parsed)) { return *e; }
+        return uc_log::printer::controlAnswer(
+          std::get<ctl::Request>(parsed),
+          uc_log::printer::ControlTarget{.target       = &port,
+                                         .unixMicros   = [] { return std::int64_t{7}; },
+                                         .steadyMicros = [this] { return now; },
+                                         .stop         = stop},
+          cancelled);
+    }
+};
+
+void waitsOnATransportThatWaits() {
+    using namespace std::chrono_literals;
+
+    namespace to = uc_log::printer::target_op;
+    {
+        WaitingTransport t;
+        auto const       answer = t.ask(R"("condition":"changed","timeout_ms":25)");
+        auto const*      w      = as<ctl::WaitAnswer>(answer);
+        CHECK(w != nullptr && !w->hit && w->first == 5 && w->last == 5 && w->waitedUs == 25'000
+                && w->unixUs == 7,
+              "a value that stays: the answer when the time is over");
+        CHECK(t.asked.size() == 3 && t.asked[0].most == 10ms && t.asked[1].most == 10ms
+                && t.asked[2].most == 5ms,
+              "asked in slices, the last one what is left of the time");
+        CHECK(t.asked[0].what == to::WaitFor::changed && t.asked[1].what == to::WaitFor::notEqual
+                && t.asked[1].value == 5 && t.asked[2].what == to::WaitFor::notEqual,
+              "changed: from the second slice on \"not the first value\"");
+        CHECK(t.asked[0].address == 536870912 && t.asked[0].size == 4
+                && t.asked[0].mask == ~std::uint64_t{},
+              "the piece as asked, no mask: all of it");
+    }
+
+    {
+        WaitingTransport t;
+        t.changesAt        = 2;
+        auto const  answer = t.ask(R"("condition":"changed","timeout_ms":1000)");
+        auto const* w      = as<ctl::WaitAnswer>(answer);
+        CHECK(w != nullptr && w->hit && w->first == 5 && w->last == 9 && w->waitedUs == 10'000
+                && t.asked.size() == 2,
+              "a value that changes in a later slice: the first value is the first slice's");
+    }
+    {
+        WaitingTransport t;
+        t.changesAt        = 1;
+        auto const  answer = t.ask(R"("condition":"eq","value":265,"mask":255,"timeout_ms":1000)");
+        auto const* w      = as<ctl::WaitAnswer>(answer);
+        CHECK(w != nullptr && w->hit && w->first == 5 && w->last == 9 && w->waitedUs == 0
+                && t.asked.size() == 1 && t.asked[0].what == to::WaitFor::equal
+                && t.asked[0].value == 9 && t.asked[0].mask == 255,
+              "eq: the value under its mask");
+    }
+    {
+        WaitingTransport t;
+        t.changesAt        = 1;
+        auto const  answer = t.ask(R"("condition":"gt","value":20,"timeout_ms":15)");
+        auto const* w      = as<ctl::WaitAnswer>(answer);
+        CHECK(
+          w != nullptr && !w->hit && w->first == 5 && w->last == 9 && t.asked.size() == 2,
+          "a value that changes without meeting the wait: the first value stays the first slice's");
+    }
+    {
+        WaitingTransport t;
+        CHECK(as<ctl::WaitAnswer>(t.ask(R"("condition":"ne","value":5,"timeout_ms":0)")) != nullptr
+                && t.asked.size() == 1 && t.asked[0].what == to::WaitFor::notEqual
+                && t.asked[0].most == 0ms,
+              "ne; no time: one look");
+        auto const below = t.ask(R"("condition":"lt","value":6,"timeout_ms":0)");
+        CHECK(as<ctl::WaitAnswer>(below) != nullptr && as<ctl::WaitAnswer>(below)->hit
+                && t.asked.back().what == to::WaitFor::below,
+              "lt");
+        auto const above = t.ask(R"("condition":"gt","value":5,"timeout_ms":0)");
+        CHECK(as<ctl::WaitAnswer>(above) != nullptr && !as<ctl::WaitAnswer>(above)->hit
+                && t.asked.back().what == to::WaitFor::above,
+              "gt: not the value itself");
+    }
+    {
+        WaitingTransport        t;
+        std::atomic<bool> const stop{true};
+        auto const  answer = t.ask(R"("condition":"eq","value":9,"timeout_ms":1000)", {}, &stop);
+        auto const* w      = as<ctl::WaitAnswer>(answer);
+        CHECK(w != nullptr && !w->hit && t.asked.size() == 1, "a printer that stops ends the wait");
+    }
+    {
+        WaitingTransport t;
+        auto const       answer = t.ask(R"("condition":"eq","value":9,"timeout_ms":1000)",
+                                        [&] { return t.asked.size() == 2; });
+        auto const*      w      = as<ctl::WaitAnswer>(answer);
+        CHECK(w != nullptr && !w->hit && t.asked.size() == 2 && w->waitedUs == 20'000,
+              "and so does a client that is gone, with the slice it is in");
+    }
+    {
+        WaitingTransport t;
+        t.refuses = "the target is not connected";
+        CHECK(errorOf(t.ask(R"("condition":"changed","timeout_ms":10)"))
+                == "the target is not connected",
+              "what the transport says against a wait is the answer");
+        t.refuses.clear();
+        t.garbage = true;
+        CHECK(errorOf(t.ask(R"("condition":"changed","timeout_ms":10)"))
+                == "wait: the transport answered what is no wait's answer",
+              "an answer that is no wait's: said");
+    }
 }
 
 namespace rf = uc_log::records_fixture;
@@ -279,6 +619,8 @@ int main() {
           "more than 8 bytes is not a number");
     CHECK(errorOf(askNamed("wait_no_value")) == "wait: this condition needs a value",
           "eq needs a value");
+    waitsOnATransportThatWaits();
+    samples();
 
     auto const messages = askNamed("messages_2");
     CHECK(as<ctl::MessagesAnswer>(messages) != nullptr
@@ -289,6 +631,22 @@ int main() {
     CHECK(as<ctl::StatusAnswer>(status) != nullptr
             && as<ctl::StatusAnswer>(status)->firmware.state == ctl::FirmwareState::match,
           "status");
+    CHECK(as<ctl::StatusAnswer>(status) != nullptr
+            && as<ctl::StatusAnswer>(status)->backend == uc_log::printer::Backend::probe
+            && as<ctl::StatusAnswer>(status)->probeWay == uc_log::printer::ProbeWay::usb
+            && as<ctl::StatusAnswer>(status)->swclk == uc_log::printer::Kilohertz{50'000},
+          "status: the probe's kind, the way to it and its clock, there and back");
+    {
+        // a J-Link before the first connection: what is not known has no key
+        auto const line = ctl::toLine(ctl::Answer{ctl::StatusAnswer{}});
+        CHECK(line.contains(R"("backend":"jlink","probe_serial":0)") && !line.contains("probe_way")
+                && !line.contains("probe_build") && !line.contains("swclk"),
+              "status: nothing said of a probe nobody was connected to");
+        ctl::StatusAnswer clocked{};
+        clocked.swclk = uc_log::printer::Kilohertz{25'000};
+        CHECK(ctl::toLine(ctl::Answer{clocked}).contains(R"("swclk_khz":25000)"),
+              "the clock as a number, its unit in the key");
+    }
     CHECK(as<ctl::ResetAnswer>(askNamed("reset")) != nullptr, "reset");
     {   // "line": true goes to the reset-pin action; false or no "line" to the ordinary one
         fx::FakeTarget fake;

@@ -26,6 +26,8 @@ target_add_uc_log_rtt_jlink(
     "probe a"
     JLINK_SCRIPT_FILE
     /keys/target.JLinkScript
+    DEBUG_KEY_FILE
+    /keys/target.debugkey
     MAP_FILE
     app.map
     HEX_FILE
@@ -38,6 +40,10 @@ target_add_uc_log_rtt_jlink(
     40100
     TRANSPORT
     tcp
+    BACKEND
+    probe
+    USB_PROBE
+    00C0FFEE
     PRE_RESET_COMMANDS
     "w4 0x4001A004 0x01000000"
     "w4 0x4001B004 0x01000000"
@@ -58,6 +64,8 @@ target_add_uc_log_rtt_jlink(
     LOG_FILTER
     /src/uc_log_filter.txt
     RTT_VIA_DLL
+    RTT_VIA_PRINTER
+    LEAVE_STUCK
     STALL_FIRST_STEP
     2)
 
@@ -75,6 +83,10 @@ target_add_uc_log_rtt_jlink(
     JLINK_PROBE
     ""
     JLINK_SCRIPT_FILE
+    ""
+    DEBUG_KEY_FILE
+    ""
+    USB_PROBE
     ""
     FLASH_UNCACHED_OFFSET
     0

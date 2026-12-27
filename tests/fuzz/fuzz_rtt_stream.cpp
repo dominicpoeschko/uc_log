@@ -88,7 +88,9 @@ extern "C" int LLVMFuzzerTestOneInput(std::uint8_t const* data,
           0,
           catalog(),
           [](std::string_view) {},
-          halted);
+          halted,
+          false,
+          false);
         if(channel.buffer.size() > uc_log::printer::RttChannel::maxBufferSize + 4096U) {
             uc_log::fuzz::fail("the buffer past MaxBufferSize", {});
         }

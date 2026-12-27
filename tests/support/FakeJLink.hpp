@@ -11,13 +11,14 @@
 #include "remote_fmt/wire.hpp"
 #include "support/Check.hpp"
 #include "support/FakeRtt.hpp"
-#include "uc_log/printer/AnnouncedReset.hpp"
+#include "uc_log/host_rtt/AnnouncedReset.hpp"
 #include "uc_log/printer/Clock.hpp"
-#include "uc_log/printer/JLinkRttReader.hpp"
+#include "uc_log/printer/CortexM.hpp"
 #include "uc_log/printer/LogEntry.hpp"
 #include "uc_log/printer/MessageLog.hpp"
 #include "uc_log/printer/RttChannel.hpp"
 #include "uc_log/printer/RttControlBlock.hpp"
+#include "uc_log/printer/RttReader.hpp"
 #include "uc_log/printer/TargetOp.hpp"
 
 #include <algorithm>
@@ -32,6 +33,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -94,6 +96,13 @@ struct FakeTransport {
         // a read the printer made and its next write
         std::function<void(std::uint32_t, std::uint32_t)> beforeRamWrite;   // guarded by mutex
         std::atomic<bool> stackUnreadable{false};                           // reads near sp throw
+        // the trace unit and the sampled program counter: DEMCR as set here (not set: as any address reads, and its
+        // TRCENA is set), DWT_PCSR the next of `pcs`, round and round - every read of it counted
+        std::optional<std::uint32_t> demcr;   // guarded by mutex
+        // VTOR, the vector table the core uses; not set: as any address reads
+        std::optional<std::uint32_t> vtor;        // guarded by mutex
+        std::vector<std::uint32_t>   pcs;         // guarded by mutex
+        std::uint64_t                pcReads{};   // guarded by mutex
 
         // ---- flash: flash() calls, the flash window's reads, a wedged flash interface
         std::atomic<int>     flashFailures{0};   // the next so many flash() calls throw
@@ -182,9 +191,11 @@ struct FakeTransport {
         std::atomic<int>               open{0};   // transports alive
         std::atomic<int>               closedWhileResetting{0};
         std::atomic<int>               rttStops{0};
-        // the firmware's wait for the ack runs out right after the printer's first read of a
-        // request: the chip resets, and the new boot's .data holds a fresh block
-        std::atomic<bool> gaveUpBeforeAck{false};
+        // the firmware's wait for the ack runs out right after the printer's n-th read of a pending
+        // request (0: it waits): the chip resets, and the new boot's .data holds a fresh block. 1: the
+        // first read (the poll that sees it); 2: the read before the drain (stillPending) - the reset
+        // comes while the rings are drained
+        std::atomic<int> gaveUpAfterReads{0};
 
         // every call that reaches the target; one while the chip resets is the bug
         void touch() {
@@ -212,6 +223,8 @@ struct FakeTransport {
         std::string   nickName{};
         bool          onUsb{};
     };
+
+    static constexpr std::string_view toolName{"J-Link"};   // it stands in for one
 
     static std::vector<Probe> listProbes() {
         return {
@@ -250,6 +263,8 @@ struct FakeTransport {
         --shared->open;
         if(shared->resetting) { ++shared->closedWhileResetting; }
     }
+
+    static constexpr std::uint32_t serialNumber() { return 123; }
 
     void stopRtt() {
         shared->touch();
@@ -463,9 +478,11 @@ struct FakeTransport {
             for(std::size_t i = 0; i != out.size(); ++i) {
                 out[i] = static_cast<std::byte>(shared->announce[i / 4] >> (8 * (i % 4)));
             }
-            if(shared->gaveUpBeforeAck && shared->announce[2] != 0) {
-                shared->gaveUpBeforeAck = false;
-                shared->announce        = {uc_log::printer::announced_reset::magicValue, 0, 0, 0};
+            if(shared->gaveUpAfterReads != 0 && shared->announce[2] != shared->announce[3]) {
+                --shared->gaveUpAfterReads;
+                if(shared->gaveUpAfterReads == 0) {
+                    shared->announce = {uc_log::host_rtt::announced_reset::magicValue, 0, 0, 0};
+                }
             }
             return;
         }
@@ -488,8 +505,37 @@ struct FakeTransport {
                 return;
             }
         }
+        if((address == 0xE000'EDFC || address == 0xE000'101C)
+           && out.size() == 4) {   // DEMCR, DWT_PCSR
+            std::scoped_lock<std::mutex> const lock{shared->mutex};
+            std::optional<std::uint32_t>       word;
+            if(address == 0xE000'EDFC) {
+                word = shared->demcr;
+            } else {
+                if(!shared->pcs.empty()) {
+                    word
+                      = shared->pcs[static_cast<std::size_t>(shared->pcReads % shared->pcs.size())];
+                }
+                ++shared->pcReads;
+            }
+            if(word) {
+                for(std::size_t i = 0; i != out.size(); ++i) {
+                    out[i] = static_cast<std::byte>(*word >> (8 * i));
+                }
+                return;
+            }
+        }
+        if(address == uc_log::printer::cortex_m::vtor && out.size() == 4) {
+            std::scoped_lock<std::mutex> const lock{shared->mutex};
+            if(shared->vtor) {
+                for(std::size_t i = 0; i != out.size(); ++i) {
+                    out[i] = static_cast<std::byte>(*shared->vtor >> (8 * i));
+                }
+                return;
+            }
+        }
         if(address == 0xE000'EDF0 && out.size() == 4) {   // DHCSR: S_RETIRE_ST, S_RESET_ST
-            std::uint32_t const dhcsr = 0x0100'0000U
+            std::uint32_t const dhcsr = 0x0100'0000U | (shared->halted ? 1U << 17 : 0U)
                                       | (shared->coreWasReset.exchange(false) ? 1U << 25 : 0U)
                                       | (shared->lockup && !shared->halted ? 1U << 19 : 0U)
                                       | (shared->asleep ? 1U << 18 : 0U);
@@ -638,7 +684,7 @@ bool waitFor(Predicate&&               predicate,
     return predicate();
 }
 
-using Reader = BasicJLinkRttReader<FakeTransport>;
+using Reader = BasicRttReader<FakeTransport>;
 
 namespace rb = uc_log::printer::rtt_block;
 using uc_log::test::FakeMemory;
@@ -665,9 +711,18 @@ struct ImageExtras {
     std::function<std::optional<std::uint32_t>()>                 announcedReset{};
     std::function<std::optional<std::uint32_t>()>                 rttEpoch{};
     std::function<std::optional<std::uint32_t>()>                 loggedBoots{};
+    std::function<std::optional<uc_log::printer::VectorTables>()> vectorTables{};
+    std::function<bool()>                                         cutsRecords{};
     std::function<uc_log::printer::RamImageStartResult()>         ramImage{};
-    std::function<bool(uc_log::printer::DirectMemoryRead const&)> decodeGate{};
-    std::function<void(uc_log::printer::DirectMemoryRead const&)> onSessionStart{};
+    std::function<void()>                                         downloaded{};
+    std::function<bool(uc_log::printer::DirectMemoryRead const&)> stillWaiting{};
+    std::function<bool(uc_log::printer::DirectMemoryRead const&,
+                       uc_log::printer::LeaveCheck const&)>
+      decodeGate{};
+    std::function<void(uc_log::printer::DirectMemoryRead const&,
+                       uc_log::printer::LeaveCheck const&)>
+      onSessionStart{};
+    std::function<std::optional<std::vector<std::byte>>(std::uint32_t, std::size_t)> constants{};
 };
 
 // What a case sets of the reader: the image's block and its one catalog string (default: the address-pattern target's
@@ -678,6 +733,7 @@ struct Setup {
     std::function<uc_log::printer::RttBlockInfo()> block
       = []() { return uc_log::printer::RttBlockInfo{0x20000100, 1}; };
     std::string           catalogText = "hello from target";   // catalog id 0
+    std::function<void()> onCatalog{};                         // as the strings are asked for
     std::function<void()> onEntry{};   // after an entry is collected (a slow consumer, a counter)
     std::function<void(std::uint32_t, std::uint32_t, std::uint32_t)> unreadBoots{};
     ImageExtras                                                      image{};
@@ -690,22 +746,29 @@ struct Setup {
 inline std::unique_ptr<Reader> makeReader(Collected& into,
                                           Setup      setup = {}) {
     auto&                        extras = setup.image;
-    uc_log::printer::ImageSource image{.block   = std::move(setup.block),
-                                       .hexFile = []() { return std::string{"fake.hex"}; },
-                                       .catalog =
-                                         [text = std::move(setup.catalogText)]() {
-                                             // a described string without arguments (remote_fmt: the format string, 0x1e, no descriptors)
-                                             return std::unordered_map<std::uint16_t, std::string>{
-                                               {0, text + '\x1e'}
-                                             };
-                                         },
-                                       .frameCheck     = std::move(extras.frameCheck),
-                                       .announcedReset = std::move(extras.announcedReset),
-                                       .rttEpoch       = std::move(extras.rttEpoch),
-                                       .loggedBoots    = std::move(extras.loggedBoots),
-                                       .ramImage       = std::move(extras.ramImage),
-                                       .decodeGate     = std::move(extras.decodeGate),
-                                       .onSessionStart = std::move(extras.onSessionStart)};
+    uc_log::printer::ImageSource image{
+      .block   = std::move(setup.block),
+      .hexFile = []() { return std::string{"fake.hex"}; },
+      .catalog =
+        [text = std::move(setup.catalogText), onCatalog = std::move(setup.onCatalog)]() {
+            if(onCatalog) { onCatalog(); }
+            // a described string without arguments (remote_fmt: the format string, 0x1e, no descriptors)
+            return std::unordered_map<std::uint16_t, std::string>{
+              {0, text + '\x1e'}
+            };
+        },
+      .frameCheck     = std::move(extras.frameCheck),
+      .announcedReset = std::move(extras.announcedReset),
+      .rttEpoch       = std::move(extras.rttEpoch),
+      .loggedBoots    = std::move(extras.loggedBoots),
+      .vectorTables   = std::move(extras.vectorTables),
+      .cutsRecords    = std::move(extras.cutsRecords),
+      .ramImage       = std::move(extras.ramImage),
+      .downloaded     = std::move(extras.downloaded),
+      .stillWaiting   = std::move(extras.stillWaiting),
+      .decodeGate     = std::move(extras.decodeGate),
+      .onSessionStart = std::move(extras.onSessionStart),
+      .constants      = std::move(extras.constants)};
     return std::make_unique<Reader>(
       uc_log::printer::ReaderConnection{.host       = "",
                                         .device     = "fake",
@@ -779,12 +842,13 @@ inline constexpr std::array<RingSpec, 1> oneKiBRing{
 inline constexpr std::uint32_t stallWord = FakeTransport::Shared::ramBase + 0x700;
 
 inline std::unique_ptr<Reader>
-stallReader(FakeTransport::Shared&                                        shared,
-            Collected&                                                    quiet,
-            std::uint32_t                                                 wordValue,
-            std::uint32_t                                                 secondValue,
-            int                                                           firstStep = 1,
-            std::function<bool(uc_log::printer::DirectMemoryRead const&)> gate      = {}) {
+stallReader(FakeTransport::Shared&                                  shared,
+            Collected&                                              quiet,
+            std::uint32_t                                           wordValue,
+            std::uint32_t                                           secondValue,
+            int                                                     firstStep = 1,
+            std::function<bool(uc_log::printer::DirectMemoryRead const&,
+                               uc_log::printer::LeaveCheck const&)> gate      = {}) {
     constexpr std::uint32_t word = stallWord;
     {
         std::scoped_lock<std::mutex> const lock{shared.mutex};
@@ -840,12 +904,13 @@ struct FlashGate {
     std::unique_ptr<Reader> start(std::vector<std::byte>& got,
                                   std::atomic<int>&       results,
                                   std::atomic<bool>&      readOk) {
-        auto const sessionStart = [&](uc_log::printer::DirectMemoryRead const& read) {
-            std::vector<std::byte> b(16);
-            readOk = read(FakeTransport::Shared::flashBase + 0x100, b);
-            got    = std::move(b);
-            ++results;
-        };
+        auto const sessionStart
+          = [&](uc_log::printer::DirectMemoryRead const& read, uc_log::printer::LeaveCheck const&) {
+                std::vector<std::byte> b(16);
+                readOk = read(FakeTransport::Shared::flashBase + 0x100, b);
+                got    = std::move(b);
+                ++results;
+            };
         return makeReader(
           flashCheck,
           {.block

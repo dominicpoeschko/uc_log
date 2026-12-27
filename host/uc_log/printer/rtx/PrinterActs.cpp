@@ -49,7 +49,7 @@ namespace {
         }
 
         void operator()(action::Connect const& c) const {
-            onTarget([s = TargetPort::ConnectionSettings{c.host, c.probe}](TargetPort& t) {
+            onTarget([s = TargetPort::ConnectionSettings{c.by, c.host, c.probe}](TargetPort& t) {
                 t.setConnection(s);
             });
         }
@@ -139,13 +139,16 @@ namespace {
             tell(p, fmt::format("no longer watching {}", shortName(a.name)));
         }
 
-        void operator()(action::Profile const&) const {
+        void operator()(action::StartProfile const& a) const {
             if(!p.inspector) { return; }
-            if(p.inspector->snapshot().profiling) {
-                p.inspector->stopProfile();
-            } else {
-                p.inspector->startProfile();
+            // a second start while one runs: said, the running one goes on
+            if(auto const refused = p.inspector->startProfile(a.request); !refused.empty()) {
+                tell(p, std::string{refused});
             }
+        }
+
+        void operator()(action::StopProfile const&) const {
+            if(p.inspector) { p.inspector->stopProfile(); }
         }
 
         void operator()(action::ClearProfile const&) const {
@@ -157,7 +160,7 @@ namespace {
 
         void operator()(action::Edit const&) const {}
 
-        void operator()(action::UseUsb const&) const {}
+        void operator()(action::ChooseWay const&) const {}
 
         void operator()(action::PickProbe const&) const {}
 
@@ -170,6 +173,8 @@ namespace {
         void operator()(action::TraceDelta const&) const {}
 
         void operator()(action::TraceHex const&) const {}
+
+        void operator()(action::ProfileView const&) const {}
     };
 }   // namespace
 

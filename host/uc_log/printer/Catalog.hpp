@@ -4,8 +4,7 @@
 // (remote_fmt's extract_sites.py): its format strings ("StringConstants", one {"id", "fmt", "args"} entry each), its
 // call sites ("Sites"), whether the image checks its frames ("FrameCheck") and its type entries ("Types"). The printer
 // reads it once per session, through remote_fmt's one catalog reader (catalog_helpers.hpp): one parse, the signature
-// table built from its "Sites". A session that starts while the tree links reads the previous catalog, which belongs to
-// the image still on the board.
+// table built from its "Sites". A session of the build before the tree's gets the catalog kept of it (KeptBuild.hpp).
 
 #include "remote_fmt/catalog_helpers.hpp"
 #include "remote_fmt/fmt_wrapper.hpp"
@@ -25,6 +24,7 @@ namespace uc_log::printer {
 
 struct Catalog {
     std::string                                    name;   // the file it came from, for messages
+    std::string                                    text;   // what stood in it
     std::unordered_map<std::uint16_t, std::string> strings;
     SignatureTable                                 signatures;
     // required: the image checks its frames (a CRC-8 per frame, start 0x57) and an unchecked one is refused; none: an
@@ -44,13 +44,14 @@ loadCatalog(std::filesystem::path const& file) {
         }
         text.assign(std::istreambuf_iterator<char>{in}, {});
     }
-    auto parsed = remote_fmt::parseCatalogFile(std::move(text));
+    auto parsed = remote_fmt::parseCatalogFile(text);
     if(!parsed) {
         return std::unexpected{
           fmt::format("the string catalog {:?}: {}", file.string(), parsed.error())};
     }
     Catalog catalog{};
     catalog.name       = file.string();
+    catalog.text       = std::move(text);
     catalog.strings    = std::move(parsed->strings);
     catalog.frameCheck = parsed->frameCheck;
     return SignatureTable::fromSites(parsed->sites)

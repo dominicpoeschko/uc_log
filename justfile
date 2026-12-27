@@ -126,9 +126,10 @@ list config=default_config: (configure config)
     ctest --test-dir "{{ build_root }}/{{ config }}" -N
 
 # request (a client's line), event (the target's log text on its way to the stream), session (bytes
-# into a real server), rtt_stream (the printer's frame extraction over a torn byte stream); details
+# into a real server), rtt_stream (the printer's frame extraction over a torn byte stream), probe_session (a debug
+# probe's end of a connection, uc_log/probe/Session.hpp, over arbitrary bytes); details
 # in tests/fuzz/README.md
-# Fuzz request|event|session|rtt_stream for SECONDS (corpus: build/<config>/tests/fuzz_corpus, findings: ./crash-*)
+# Fuzz request|event|session|rtt_stream|probe_session for SECONDS (corpus: build/<config>/tests/fuzz_corpus, findings: ./crash-*)
 fuzz name="request" seconds="120" config="clang": (build config)
     #!/usr/bin/env bash
     set -euo pipefail
@@ -137,11 +138,13 @@ fuzz name="request" seconds="120" config="clang": (build config)
         request|event|session) fuzzer="$tests/uc_log_fuzz_control_{{ name }}"
                                extra=(-dict="{{ root }}/tests/fuzz/control_protocol.dict") ;;
         rtt_stream) fuzzer="$tests/uc_log_fuzz_rtt_stream"; extra=() ;;
-        *) echo "just fuzz: no fuzzer {{ name }} (request, event, session, rtt_stream)" >&2; exit 2 ;;
+        probe_session) fuzzer="$tests/uc_log_fuzz_probe_session"; extra=() ;;
+        *) echo "just fuzz: no fuzzer {{ name }} (request, event, session, rtt_stream, probe_session)" >&2; exit 2 ;;
     esac
     mkdir -p "$tests/fuzz_corpus/{{ name }}"
     "$tests/uc_log_control_protocol_tool" seeds "$tests/fuzz_seeds"
-    corpora=("$tests/fuzz_corpus/{{ name }}" "$tests/fuzz_seeds/{{ name }}")
+    corpora=("$tests/fuzz_corpus/{{ name }}")
+    [ -d "$tests/fuzz_seeds/{{ name }}" ] && corpora+=("$tests/fuzz_seeds/{{ name }}")
     [ -d "{{ root }}/tests/fuzz/regressions/{{ name }}" ] && corpora+=("{{ root }}/tests/fuzz/regressions/{{ name }}")
     "$fuzzer" -max_total_time={{ seconds }} -timeout=30 "${extra[@]}" "${corpora[@]}"
 

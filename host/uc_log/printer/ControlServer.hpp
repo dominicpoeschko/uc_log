@@ -51,7 +51,11 @@ public:
     using ErrorF  = std::function<void(std::string_view)>;
     using StatusF = std::function<void(SocketPortStatus, std::uint16_t)>;
 
-    static constexpr std::size_t sendQueueCap    = 4 * 1024 * 1024;
+    static constexpr std::size_t sendQueueCap = 4 * 1024 * 1024;
+    // The longest answer there is fits a client's queue - one that never fits would be dropped without a word, and
+    // its client would wait for it. That answer is a sample's with every address it may list, 47 bytes each
+    // ({"pc":4294967294,"count":18446744073709551615} and a comma), and its cores' totals around them.
+    static_assert((control::maxSampleCounts * 47) + 4096 <= sendQueueCap);
     static constexpr std::size_t maxLineBytes    = 64 * 1024;
     static constexpr std::size_t maxPendingBytes = 1024 * 1024;
     static constexpr std::size_t workers         = 8;
@@ -593,13 +597,15 @@ private:
             auto const& request = *needed;
             bool const  isLong  = std::holds_alternative<control::Wait>(request)
                                || std::holds_alternative<control::Reset>(request)
-                               || std::holds_alternative<control::Flash>(request);
+                               || std::holds_alternative<control::Flash>(request)
+                               || std::holds_alternative<control::Sample>(request);
             if(isLong && longRequests_.fetch_add(1) >= maxLongRequests) {
                 --longRequests_;
-                send(*client,
-                     control::toLine(control::Answer{control::Error{
-                       .error = fmt::format("busy: {} waits, resets or flashes already run",
-                                            maxLongRequests)}}));
+                send(
+                  *client,
+                  control::toLine(control::Answer{control::Error{
+                    .error = fmt::format("busy: {} waits, samples, resets or flashes already run",
+                                         maxLongRequests)}}));
                 continue;
             }
             auto answer = [&] {

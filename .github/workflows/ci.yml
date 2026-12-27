@@ -43,10 +43,12 @@ jobs:
             - name: Set up C++ environment
               # multilib: the 32-bit glibc and libgcc uc_log_test_loss_ledger links with -m32 (rtt's ring tests run in rtt's own CI)
               # (the libc++ jobs skip it, there is no 32-bit libc++ package)
+              # libusb: with it the printer's USB transport to a debug probe is compiled (host/uc_log/probe/UsbLibusb.cpp),
+              # without it a stand-in that says there is none
               run: |
                 sed -i '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf
                 pacman -Syu --noconfirm --disable-download-timeout
-                pacman -S --noconfirm --disable-download-timeout git cmake base-devel python ccache lib32-glibc lib32-gcc-libs ${{ matrix.compiler.cc == 'clang' && 'clang llvm' || '' }} ${{ matrix.compiler.stdlib == 'libc++' && 'libc++ lld' || '' }}
+                pacman -S --noconfirm --disable-download-timeout git cmake base-devel python ccache pkgconf libusb lib32-glibc lib32-gcc-libs ${{ matrix.compiler.cc == 'clang' && 'clang llvm' || '' }} ${{ matrix.compiler.stdlib == 'libc++' && 'libc++ lld' || '' }}
 
             - name: Checkout repository
               uses: actions/checkout@v7
@@ -91,6 +93,13 @@ jobs:
                 CC: ${{ matrix.compiler.cc }}
                 CXX: ${{ matrix.compiler.cxx }}
 
+            - name: The USB transport is in the build
+              run: |
+                grep -q '^LIBUSB_FOUND:INTERNAL=1$' build/CMakeCache.txt || {
+                    echo "::error::no libusb-1.0 (1.0.27 or later) found: the USB transport is not compiled"
+                    exit 1
+                }
+
             - name: Build project
               run: cmake --build build -j"$(nproc)"
 
@@ -110,6 +119,52 @@ jobs:
             # the other) run in the ship entries only: a sanitizer changes no compile error.
             - name: Run tests
               run: cd build && ctest --output-on-failure -j"$(nproc)" ${{ matrix.compiler.sanitizer && '-LE compile_check' || '' }}
+
+    # The printer of a machine without SEGGER's library. Every other job has the in-process fake in its place, so this is
+    # the only one that looks for the library and does not find it: the printer builds, and asked for a J-Link it says
+    # why it cannot and ends, instead of trying again for ever.
+    without_jlink_library:
+        runs-on: ubuntu-latest
+        container:
+            image: archlinux:latest
+
+        steps:
+            - name: Set up C++ environment
+              run: |
+                pacman -Syu --noconfirm --disable-download-timeout
+                pacman -S --noconfirm --disable-download-timeout git cmake ninja base-devel python pkgconf libusb clang llvm
+
+            - name: Checkout repository
+              uses: actions/checkout@v7
+              with:
+                submodules: recursive
+
+            - name: Configure CMake
+              run: >
+                cmake -S . -B build -G Ninja
+                -DUSE_FORCE_FETCH=ON
+                -DUSE_WARNINGS_AS_ERRORS=ON
+                -DCMAKE_BUILD_TYPE=Release
+                -DUSE_NATIVE_FLAG=OFF
+                -DUSE_LTO=OFF
+                -DUSE_OPTIMIZE_LEVEL=1
+              env:
+                CC: clang
+                CXX: clang++
+
+            - name: Build the printer
+              run: cmake --build build --target uc_log_printer
+
+            - name: Asked for a J-Link it says why it cannot, and ends
+              timeout-minutes: 5
+              run: |
+                code=0
+                timeout 60 build/uc_log_printer --disable_ui --device RP2350_M33_0 --speed 4000 --map_file none.map \
+                    --hex_file none.hex --string_constants_file none.json --build_command true --log_dir log \
+                    > said.txt 2>&1 || code=$?
+                cat said.txt
+                test "$code" -eq 1
+                grep "built without SEGGER's J-Link library" said.txt
 
     # clang-tidy (Kvasir_SDK master's tools/tidy.py and .clang-tidy, .github/actions/tidy) over the clang ship
     # configuration, in three jobs of a third of the units each, beside the builds: a configured Ninja tree is all the
@@ -131,7 +186,7 @@ jobs:
               run: |
                 sed -i '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf
                 pacman -Syu --noconfirm --disable-download-timeout
-                pacman -S --noconfirm --disable-download-timeout git cmake ninja base-devel python lib32-glibc lib32-gcc-libs clang llvm
+                pacman -S --noconfirm --disable-download-timeout git cmake ninja base-devel python pkgconf libusb lib32-glibc lib32-gcc-libs clang llvm
 
             - name: Checkout repository
               uses: actions/checkout@v7
@@ -151,6 +206,14 @@ jobs:
               env:
                 CC: clang
                 CXX: clang++
+
+            # (without libusb the runner would tidy the stand-in instead)
+            - name: The USB transport is in the build
+              run: |
+                grep -q '^LIBUSB_FOUND:INTERNAL=1$' build/CMakeCache.txt || {
+                    echo "::error::no libusb-1.0 (1.0.27 or later) found: the USB transport is not compiled"
+                    exit 1
+                }
 
             - name: clang-tidy
               uses: kvasir-io/Kvasir_SDK/.github/actions/tidy@master

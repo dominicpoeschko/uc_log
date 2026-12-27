@@ -1,7 +1,7 @@
 #pragma once
 
 // What a window asks a value for, for any front end: each question's title, what it explains and what its field
-// holds empty, and the choices under the field - the answers given before, the J-Links on USB, the addresses of this
+// holds empty, and the choices under the field - the answers given before, the probes there, the addresses of this
 // machine, a directory's entries, a few numbers, the data symbols part of a name matches, the times of the log. A
 // window shows them in a dialog, a click puts a choice in (a directory: goes into it) or answers with it; what an
 // answer does stays the window's. The directory listing reads the file system (the interfaces: LocalAddresses.hpp):
@@ -10,16 +10,21 @@
 #include "uc_log/printer/InspectorText.hpp"
 #include "uc_log/printer/LocalAddresses.hpp"
 #include "uc_log/printer/MetricTable.hpp"
+#include "uc_log/printer/ProbeInUse.hpp"
+#include "uc_log/printer/ProbeNames.hpp"
 #include "uc_log/printer/TargetInspector.hpp"
 #include "uc_log/printer/TargetPort.hpp"
 #include "uc_log/printer/TextMatch.hpp"
 #include "uc_log/printer/WindowActions.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <filesystem>
 #include <fmt/format.h>
 #include <initializer_list>
+#include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -38,9 +43,33 @@ struct Question {
       false};   // the first choice is marked from the start: part of a name is no answer
 };
 
-/// The question for `field` (`index`: a duplex channel's ordinal).
-inline Question questionOf(Field       field,
-                           std::size_t index = 0) {
+/// The question for `field` (`index`: a duplex channel's ordinal; `tool`: what the printer connects through, as the
+/// transport names itself - TargetPort::toolName; `probeBackend`: the printer reaches its target through a Kvasir debug
+/// probe, --backend probe - `by`: on USB, found by a search or at an address).
+inline Question questionOf(Field            field,
+                           std::size_t      index,
+                           std::string_view tool,
+                           bool             probeBackend = false,
+                           ConnectBy        by           = ConnectBy::search) {
+    if(probeBackend && field == Field::probe && by == ConnectBy::usb) {
+        return {
+          "🔌 The Kvasir probe on USB",
+          "its serial number, 8 hexadecimal digits; empty: the only one there - Connect uses it",
+          "serial number",
+          false};
+    }
+    if(probeBackend && field == Field::probe) {
+        return {"🔌 The Kvasir probe a search finds",
+                "its name or serial number; empty: the only one that answers - Connect uses it",
+                "name or serial number",
+                false};
+    }
+    if(probeBackend && field == Field::host) {
+        return {"🌐 The Kvasir probe at an address",
+                "its IP address or host name, or address:port - Connect uses it",
+                "e.g. 192.0.2.7",
+                false};
+    }
     switch(field) {
     case Field::search:
         return {"🔎 Search the log",
@@ -102,7 +131,7 @@ inline Question questionOf(Field       field,
                 "serial number or nickname",
                 false};
     case Field::host:
-        return {"🌐 The J-Link over IP",
+        return {fmt::format("🌐 The {} over IP", tool),
                 "its IP address or host name - Connect uses it",
                 "e.g. 192.0.2.7",
                 false};
@@ -130,6 +159,18 @@ inline Question questionOf(Field       field,
           "click on one marks it; empty: all",
           "e.g. adc or [V]",
           false};
+    case Field::profileDuration:
+        return {"⏱ How long the profile samples",
+                "seconds, or with ms or min: 1 ms to 10 min; ▶ Start on the profile page samples "
+                "that long",
+                "e.g. 10 or 500ms",
+                false};
+    case Field::profileCores:
+        return {"🧮 The cores the profile samples",
+                "the chip's core numbers (0 to 7, more: a space), sampled by a Kvasir debug probe "
+                "itself; empty: the core the printer is attached to - what every probe can",
+                "e.g. 0 1, or empty",
+                false};
     }
     return {};
 }
@@ -171,6 +212,54 @@ inline std::vector<Choice> numberChoices(std::initializer_list<unsigned> numbers
     return out;
 }
 
+/// The cores a profile samples: the attached one (every probe), each of the first `chipCores`, all of them; `now`
+/// (core numbers separated by spaces, "" the attached one) ticked.
+inline std::vector<Choice> profileCoreChoices(std::string_view now,
+                                              unsigned         chipCores = 2) {
+    std::vector<Choice> out{
+      {"", "the attached core", "the one the printer is attached to: every probe", false, false}
+    };
+    std::string all;
+    for(unsigned c = 0; c != chipCores; ++c) {
+        out.push_back({std::to_string(c),
+                       fmt::format("core {}", c),
+                       "by a Kvasir debug probe itself",
+                       false,
+                       false});
+        all += (all.empty() ? "" : " ") + std::to_string(c);
+    }
+    if(chipCores > 1) {
+        out.push_back({all, fmt::format("cores {}", all), "each, and all together", false, false});
+    }
+    for(auto& c : out) { c.on = c.value == now; }
+    return out;
+}
+
+/// A ProfileStart's cores as a question's value: their numbers separated by spaces, "" for none named.
+inline std::string profileCoresValue(std::uint8_t cores) {
+    std::string out;
+    for(unsigned c = 0; c != 8; ++c) {
+        if((cores & (1U << c)) != 0) { out += (out.empty() ? "" : " ") + std::to_string(c); }
+    }
+    return out;
+}
+
+/// A question's value as a ProfileStart's cores (bit n: core n; 8 bits, so 0 to 7): numbers separated by spaces or
+/// commas, none for the attached core. nullopt: something else.
+inline std::optional<std::uint8_t> profileCoresOf(std::string_view text) {
+    std::string spaced{text};
+    std::ranges::replace(spaced, ',', ' ');
+    unsigned cores{};
+    for(auto const& word : queryWords(spaced)) {
+        unsigned   core{};
+        auto const end      = std::to_address(word.end());
+        auto const [at, ec] = std::from_chars(std::to_address(word.begin()), end, core);
+        if(ec != std::errc{} || at != end || core > 7) { return std::nullopt; }
+        cores |= 1U << core;
+    }
+    return static_cast<std::uint8_t>(cores);
+}
+
 /// What the sockets can bind: this machine only, every interface, then each interface's own address; `now` ticked.
 inline std::vector<Choice> addressChoices(std::vector<LocalAddress> const& own,
                                           std::string_view                 now) {
@@ -187,22 +276,26 @@ inline std::vector<Choice> addressChoices(std::vector<LocalAddress> const& own,
     return out;
 }
 
-/// The J-Links on USB by serial number, "" the only one; `now` ticked.
+/// The probes `by` reaches by serial number, "" the only one; `now` ticked. The J-Links on USB, or with `probeBackend`
+/// the Kvasir probes there, or those that answered a search. (A J-Link on the network is reached by --host, not from
+/// this list.)
 inline std::vector<Choice> probeChoices(std::vector<TargetPort::Probe> const& probes,
-                                        std::string_view                      now) {
+                                        std::string_view                      now,
+                                        bool                                  probeBackend = false,
+                                        ConnectBy                             by = ConnectBy::usb) {
     std::vector<Choice> out{
-      {"", "any", "the only J-Link on USB", false, now.empty()}
+      {"", "any", std::string{anyProbeText(probeBackend, by)}, false, now.empty()}
     };
     for(auto const& p : probes) {
-        if(!p.onUsb) { continue; }
-        auto const serial = std::to_string(p.serialNumber);
+        if(!reachedBy(p, probeBackend, by) || (!p.onUsb && !p.kvasir)) { continue; }
+        auto const serial = serialText(p.serialNumber, p.kvasir);
         out.push_back({serial,
                        p.nickName.empty()
                          ? fmt::format("{} {}", p.product, serial)
                          : fmt::format("{} {} \"{}\"", p.product, serial, p.nickName),
-                       "on USB",
+                       p.onUsb ? "on USB" : "on the network",
                        false,
-                       now == serial || (!p.nickName.empty() && now == p.nickName)});
+                       asksFor(now, p)});
     }
     return out;
 }

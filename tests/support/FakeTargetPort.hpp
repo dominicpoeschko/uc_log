@@ -12,8 +12,10 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -32,9 +34,15 @@ struct FakeTargetPort final : printer::TargetPort {
     std::atomic<int>           flashes{};
     std::atomic<int>           resets{};
     std::atomic<int>           probeResets{};
-    std::vector<Probe>         probeList{};
+    std::atomic<bool>
+      waits{};   // the transport behind it waits by itself: target_op::Wait reaches onAccess
+    std::vector<Probe>                 probeList{};
+    std::optional<printer::ProbeInUse> probe{};   // set before another thread asks
 
     FakeTargetPort() = default;
+
+    // named as the printer's default backend
+    std::string_view toolName() const override { return "J-Link"; }
 
     explicit FakeTargetPort(Access access UC_LOG_LIFETIMEBOUND) : onAccess{std::move(access)} {}
 
@@ -43,6 +51,8 @@ struct FakeTargetPort final : printer::TargetPort {
         if(!onAccess) { return std::unexpected{std::string{"no target in this test"}}; }
         return onAccess(ops);
     }
+
+    std::optional<printer::ProbeInUse> probeInUse() const override { return probe; }
 
     LinkStatus linkStatus() const override {
         std::scoped_lock<std::mutex> lock{linkMutex};
@@ -57,6 +67,8 @@ struct FakeTargetPort final : printer::TargetPort {
     }
 
     bool isHalted() const override { return halted; }
+
+    bool waitsByItself() const override { return waits; }
 
     bool isFlashing() const override { return flashing; }
 
@@ -87,7 +99,11 @@ struct FakeTargetPort final : printer::TargetPort {
     std::uint64_t getProbesVersion() const override { return probesVersion; }
 
     void setConnection(ConnectionSettings settings) override {
-        said("Set connection: host \"" + settings.host + "\" probe \"" + settings.probe + "\"");
+        std::string const by = settings.by == printer::ConnectBy::usb    ? "on USB"
+                             : settings.by == printer::ConnectBy::search ? "by a search"
+                                                                         : "by address";
+        said("Set connection: host \"" + settings.host + "\" probe \"" + settings.probe + "\" "
+             + by);
     }
 
     void setNoLogTimeout(std::uint32_t seconds) override {

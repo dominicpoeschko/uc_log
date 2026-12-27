@@ -1,14 +1,17 @@
 // The announced-reset block: found in both linkers' maps, decoded, and when it asks for an ack.
 #include "support/Check.hpp"
+#include "uc_log/host_rtt/AnnouncedReset.hpp"
 #include "uc_log/printer/AnnouncedReset.hpp"
 #include "uc_log/printer/MapSymbols.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <sstream>
 #include <string>
 
-using namespace uc_log::printer::announced_reset;
+using namespace uc_log::host_rtt::announced_reset;
+using uc_log::printer::announced_reset::symbol;
 
 namespace {
 
@@ -72,6 +75,16 @@ int main() {
     put(0, 0x12345678);
     put(2, 5);
     CHECK(!decode(raw).pending(), "no magic: not the block");
+    // the pause a request gets: the default, what the firmware asks for in bits 31:16 (100 ms units), at most 10 min
+    put(0, magicValue);
+    put(2, 1);
+    CHECK(decode(raw).pause() == printerPause, "no stay-away asked: the default pause");
+    put(2, (30U << 16U) | 1U);
+    CHECK(decode(raw).pause() == std::chrono::milliseconds{3000}, "3 s asked: 3 s");
+    put(2, (5U << 16U) | 1U);
+    CHECK(decode(raw).pause() == printerPause, "less than the default asked: the default");
+    put(2, 0xFFFF'0001U);
+    CHECK(decode(raw).pause() == printerPauseMax, "more than 10 min asked: 10 min");
     // the firmware's bytes: "ATSR", "HARM"
     CHECK(magicValue == 0x5253'5441U && hostArmed == 0x4D52'4148U,
           "the numbers of Kvasir_SDK Runtime/AnnouncedReset.hpp");

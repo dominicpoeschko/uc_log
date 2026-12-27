@@ -2,12 +2,14 @@
 // channel's lines never change order, nothing is lost or doubled, channels merge by target time
 // within the delay, nothing waits past delay + maxHold, and the destructor hands out the rest.
 #include "support/Check.hpp"
+#include "support/CheckFmt.hpp"
 #include "uc_log/printer/TimeDelayedQueue.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <fmt/ranges.h>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -257,6 +259,115 @@ void flushAtSessionStart() {
         }
     }
 }
+
+// A fence runs once every line appended in front of it is handed out - what the printer's place in a probe's stream is
+// kept by: the log file's rows written in the fence have every line the place covers - and it changes nothing about
+// the merge: the lines on both sides of it wait for the delay and come out by target time.
+void fenceBehindItsLines() {
+    Harness h{200ms, 1000ms};
+    std::vector<std::vector<std::int64_t>>
+               seen;   // the times handed out when each fence ran (under the collector's lock)
+    auto&      queue = uc_log::test::need(h.queue, "the queue");
+    auto const times = [&] {
+        std::vector<std::int64_t> t;
+        t.reserve(h.collector.out.size());
+        for(auto const& o : h.collector.out) { t.push_back(o.line.time); }
+        return t;
+    };
+    using Ahead = std::vector<std::pair<int, std::uint64_t>>;
+    std::vector<Ahead> ahead;   // what each fence was told is out of the lines behind it
+    auto const         note = [&](auto const& told) {
+        std::scoped_lock<std::mutex> const lock{h.collector.mutex};
+        seen.push_back(times());
+        auto& by = ahead.emplace_back();
+        for(auto const& [channel, lines] : told) {
+            by.emplace_back(static_cast<int>(channel), lines);
+        }
+    };
+    auto const fences = [&] {
+        std::scoped_lock<std::mutex> const lock{h.collector.mutex};
+        return seen;
+    };
+    queue.fence(note);   // nothing in front of it
+    Clock::sleep_for(10ms);
+    CHECK_EQ(fences().size(), std::size_t{1}, "a fence with nothing in front of it runs at once");
+    h.append({0, 10, 0});
+    h.append({0, 20, 1});
+    queue.fence(note);
+    Clock::sleep_for(100ms);
+    // a read later: a line of another ring, earlier in the target's time than the last in front of the fence
+    h.append({1, 15, 0});
+    h.append({1, 30, 1});
+    queue.fence(note);
+    CHECK_EQ(fences().size(),
+             std::size_t{1},
+             "the lines in front of it wait for the delay, and the fence for them");
+    Clock::sleep_for(400ms);
+    CHECK_EQ(fences(),
+             (std::vector<std::vector<std::int64_t>>{
+               {},
+               {10, 15, 20},
+               {10, 15, 20, 30}
+    }),
+             "merged by target time across the fence; each fence right behind the last line in "
+             "front of it");
+    h.append({0, 40, 2});
+    queue.fence(note);
+    Clock::sleep_for(100ms);
+    h.append(
+      {0, 45, 3});   // the first line behind the fence, still waiting when the fence's own is out
+    Clock::sleep_for(150ms);
+    CHECK_EQ(fences().size(), std::size_t{4}, "a fence does not wait for the line right behind it");
+    queue.fence(note);   // behind a line that still waits
+    queue.flush();
+    CHECK(fences().size() == 5 && fences().back().size() == 6,
+          "a flush runs the fences behind its lines");
+    {
+        std::scoped_lock<std::mutex> const lock{h.collector.mutex};
+        CHECK(ahead == (std::vector<Ahead>{{}, {{1, 1}}, {}, {}, {}}),
+              "each told how many lines of each channel behind it are out already: 15 of channel 1 "
+              "went in front of 20");
+    }
+    h.append({0, 50, 4});
+    queue.fence(note);
+    h.append(
+      {1, 45, 2});   // out in front of 50, and channel 1 had lines in front of the fence before
+    std::map<int, int> const count{
+      {0, 5},
+      {1, 3}
+    };
+    CHECK(perChannelIntact(h.finish(), count, "fence"), "fence: every line once, in order");
+    CHECK(fences().size() == 6 && fences().back().size() == 8, "and so does the queue's end");
+    CHECK(ahead.back()
+            == (Ahead{
+              {1, 1}
+    }),
+          "told of the lines behind it alone");
+}
+
+// The reader's way through a probe: a fence behind every read, two rings that come in turns 60 ms apart - a ring's
+// lines a read later than the other's later ones. The log is in target-time order all the same.
+void mergesAcrossFences() {
+    Harness            h{200ms, 1000ms};
+    auto&              queue = uc_log::test::need(h.queue, "the queue");
+    std::map<int, int> count;
+    int                fences{};
+    for(int read = 0; read != 40; ++read) {
+        int const channel = read % 2;
+        for(int i = 0; i != 20; ++i) {
+            h.append(
+              {channel, ((read / 2) * 1000) + (i * 10) + (channel == 0 ? 5 : 0), count[channel]++});
+        }
+        queue.fence([&fences](auto const& /*ahead*/) { ++fences; });
+        Clock::sleep_for(60ms);
+    }
+    auto const out = h.finish();
+    CHECK(perChannelIntact(out, count, "across fences"),
+          "across fences: per channel in order, all");
+    CHECK(std::ranges::is_sorted(out, {}, [](Out const& o) { return o.line.time; }),
+          "across fences: target time never goes back");
+    CHECK_EQ(fences, 40, "and every fence ran");
+}
 }   // namespace
 
 int main(int    argc,
@@ -273,5 +384,7 @@ int main(int    argc,
                                {             "noStarvation",              noStarvation},
                                {           "boundedLatency",            boundedLatency},
                                {"destructorHandsOutTheRest", destructorHandsOutTheRest},
+                               {      "fenceBehindItsLines",       fenceBehindItsLines},
+                               {       "mergesAcrossFences",        mergesAcrossFences},
     });
 }

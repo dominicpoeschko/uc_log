@@ -56,6 +56,7 @@ public:
       : model_{model}
       , messages_{model.messages()}
       , builds_{model.builds()}
+      , probeBackend_{options.probeBackend}
       , stats_{options.stats} {
         if(options.frameInterval != std::chrono::microseconds::zero()) {
             pacer_.setInterval(options.frameInterval);
@@ -102,10 +103,9 @@ public:
         }
     }
 
-    int run(TargetPort&        target,
-            std::string const& buildCommand,
-            std::string const& initialHost,
-            std::string const& initialProbe) {
+    int run(TargetPort&                           target,
+            std::string const&                    buildCommand,
+            TargetPort::ConnectionSettings const& initial) {
         builds_.initialize(buildCommand);
         target_ = &target;
         worker_.emplace();
@@ -174,7 +174,7 @@ public:
               }});
         app_->setCompiledFilter(&compiledFilter_);
         app_->setMetricSource(&store_);
-        app_->setConnection(initialHost, initialProbe);
+        app_->setConnection(initial, probeBackend_);
         checkSize();
         frame();
 
@@ -260,6 +260,7 @@ private:
     std::size_t           messageClears_{0};
     std::uint64_t         buildSeen_{std::numeric_limits<std::uint64_t>::max()};
     std::atomic<bool>     exporting_{false};
+    bool probeBackend_;   // --backend probe: the debugger page speaks of Kvasir probes
     // --ui_stats: what the window cost, said at the end
     bool                             stats_;
     std::size_t                      wakes_{0};
@@ -387,8 +388,10 @@ private:
         facts_.duplex     = model_.duplexInfo();
         facts_.statistics = model_.statistics();
         facts_.link       = link;
+        facts_.probe      = target_->probeInUse();
         facts_.halted     = target_->isHalted();
         facts_.flashing   = flashing;
+        facts_.tool       = target_->toolName();
         if(auto const v = target_->getProbesVersion(); v != probesSeen_) {
             probesSeen_   = v;
             facts_.probes = target_->getProbes();
@@ -452,11 +455,10 @@ void Gui::setStopRequest(std::function<bool()> stopRequested) {
 
 void Gui::triggerRedraw() { window_->requestFrame(); }
 
-int Gui::run(TargetPort&        target,
-             std::string const& buildCommand,
-             std::string const& initialHost,
-             std::string const& initialProbe) {
-    return window_->run(target, buildCommand, initialHost, initialProbe);
+int Gui::run(TargetPort&                           target,
+             std::string const&                    buildCommand,
+             TargetPort::ConnectionSettings const& initial) {
+    return window_->run(target, buildCommand, initial);
 }
 
 }   // namespace uc_log::printer::rtx

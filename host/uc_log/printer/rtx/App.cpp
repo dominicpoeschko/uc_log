@@ -68,9 +68,13 @@ App::App(EntryStore::Mirror const& mirror UC_LOG_LIFETIMEBOUND,
     page->pressed      = tool;
     page->changed      = [this] { relayout(); };
     page->scrolledTo   = [this](std::size_t, std::size_t first) {
-        // the metrics' table is the one page box that scrolls
-        pages_.metricTop    = first;
-        pages_.metricFollow = false;
+        // the one box of a page that scrolls: the metrics' table, the profile's
+        if(panel_ == Tab::profile) {
+            pages_.profileTop = first;
+        } else {
+            pages_.metricTop    = first;
+            pages_.metricFollow = false;
+        }
         relayout();
     };
     status->chosen = [this](Command command) { run(command); };
@@ -130,7 +134,7 @@ std::size_t App::panelRows() const {
     }
     // the metrics panel: half the window, a plot needs the rows
     if(panel_ == Tab::metrics || panel_ == Tab::settings || panel_ == Tab::debugger
-       || panel_ == Tab::health || panel_ == Tab::inspect)
+       || panel_ == Tab::health || panel_ == Tab::inspect || panel_ == Tab::profile)
     {
         return static_cast<std::size_t>(std::clamp(height_ / 2, 8, 30));
     }

@@ -6,7 +6,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <istream>
+#include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -98,7 +101,8 @@ inline std::uint32_t imageCrc(std::span<HexSegment const> segments) {
 }
 
 struct ImageCheck {
-    enum class Result { match, different, unreadable };
+    /// `left`: CompareOptions::leave ended the compare before it knew
+    enum class Result { match, different, unreadable, left };
 
     Result        result{Result::unreadable};
     std::uint32_t firstDifference{};   // an address, for Result::different
@@ -106,34 +110,71 @@ struct ImageCheck {
     std::string   error{};
 };
 
-/// Only below the Cortex-M SRAM base: RAM changes as soon as the firmware runs.
+struct CompareOptions {
+    /// the chunk that holds this address is compared first: where an image says which build it is (its build-id note)
+    std::optional<std::uint32_t> firstAt{};
+    /// asked before every read: true leaves the compare (Result::left) - something waits that its answer is not worth
+    std::function<bool()> leave{};
+};
+
+/// Only below the Cortex-M SRAM base: RAM changes as soon as the firmware runs. Most targets that run another image
+/// are known by one of the first three reads: the chunk of CompareOptions::firstAt (another build), the image's last
+/// one (a flashing cut part way that wrote from the start leaves the old end), its first one (a flashing that writes
+/// its first sector last leaves that blank; a smaller image flashed over this one leaves this one's whole end). Then the
+/// rest from the end. The order matters where a read is slow: a small image over a big one left 340 KiB that matched
+/// behind it, 2-8 s through a probe. firstDifference is the first differing byte of the first chunk found to differ.
 template<typename ReadF>
 ImageCheck compareImage(std::span<HexSegment const> segments,
-                        ReadF&&                     read) {
+                        ReadF&&                     read,
+                        CompareOptions const&       options = {}) {
     static constexpr std::uint32_t sramBase = 0x2000'0000U;
     static constexpr std::size_t   chunk    = 4096;
-    ImageCheck                     check{};
-    std::vector<std::byte>         buffer(chunk);
+
+    struct Chunk {
+        std::uint32_t              address;
+        std::span<std::byte const> data;
+    };
+
+    std::vector<Chunk> chunks;
     for(auto const& s : segments) {
         if(s.address >= sramBase) { continue; }
-        for(std::size_t done = 0; done < s.data.size(); done += chunk) {
-            std::size_t const n   = std::min(chunk, s.data.size() - done);
-            auto const        out = std::span{buffer}.first(n);
-            auto const        at  = s.address + static_cast<std::uint32_t>(done);
-            if(!read(at, out)) {
-                check.result = ImageCheck::Result::unreadable;
-                check.error  = "cannot read target memory";
-                return check;
-            }
-            for(std::size_t i = 0; i != n; ++i) {
-                if(out[i] != s.data[done + i]) {
-                    check.result          = ImageCheck::Result::different;
-                    check.firstDifference = at + static_cast<std::uint32_t>(i);
-                    return check;
-                }
-            }
-            check.comparedBytes += n;
+        for(std::size_t at = 0; at < s.data.size(); at += chunk) {
+            chunks.push_back({s.address + static_cast<std::uint32_t>(at),
+                              std::span{s.data}.subspan(at, std::min(chunk, s.data.size() - at))});
         }
+    }
+    std::ranges::reverse(chunks);
+    if(chunks.size() > 2) { std::rotate(chunks.begin() + 1, chunks.end() - 1, chunks.end()); }
+    if(options.firstAt) {
+        auto const first = std::ranges::find_if(chunks, [&](Chunk const& c) {
+            return *options.firstAt >= c.address && *options.firstAt < c.address + c.data.size();
+        });
+        if(first != chunks.end()) { std::rotate(chunks.begin(), first, first + 1); }
+    }
+    ImageCheck             check{};
+    std::vector<std::byte> buffer(chunk);
+    for(auto const& c : chunks) {
+        if(options.leave && options.leave()) {
+            check.result = ImageCheck::Result::left;
+            return check;
+        }
+        auto const out = std::span{buffer}.first(c.data.size());
+        if(!read(c.address, out)) {
+            // a read that waited for the flash and was left is no unreadable target
+            check.result = options.leave && options.leave() ? ImageCheck::Result::left
+                                                            : ImageCheck::Result::unreadable;
+            if(check.result == ImageCheck::Result::unreadable) {
+                check.error = "cannot read target memory";
+            }
+            return check;
+        }
+        if(auto const differs = std::ranges::mismatch(out, c.data); differs.in1 != out.end()) {
+            check.result = ImageCheck::Result::different;
+            check.firstDifference
+              = c.address + static_cast<std::uint32_t>(differs.in1 - out.begin());
+            return check;
+        }
+        check.comparedBytes += c.data.size();
     }
     check.result
       = check.comparedBytes != 0 ? ImageCheck::Result::match : ImageCheck::Result::unreadable;
@@ -153,18 +194,28 @@ struct FlashCheck {
         return flash.result == ImageCheck::Result::match
             && cached.result == ImageCheck::Result::different;
     }
+
+    /// CompareOptions::leave ended one of the two compares: nothing is known
+    [[nodiscard]] bool left() const {
+        return flash.result == ImageCheck::Result::left
+            || cached.result == ImageCheck::Result::left;
+    }
 };
 
 template<typename ReadF>
 FlashCheck checkFlash(std::span<HexSegment const> segments,
                       ReadF&&                     read,
-                      std::uint32_t               uncachedOffset) {
+                      std::uint32_t               uncachedOffset,
+                      CompareOptions const&       options = {}) {
     FlashCheck check{};
-    check.flash = compareImage(segments, [&](std::uint32_t address, std::span<std::byte> out) {
-        return read(address + uncachedOffset, out);
-    });
+    check.flash = compareImage(
+      segments,
+      [&](std::uint32_t address, std::span<std::byte> out) {
+          return read(address + uncachedOffset, out);
+      },
+      options);
     if(check.flash.result == ImageCheck::Result::match && uncachedOffset != 0) {
-        check.cached = compareImage(segments, read);
+        check.cached = compareImage(segments, read, options);
     }
     return check;
 }

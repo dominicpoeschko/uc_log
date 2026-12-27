@@ -11,13 +11,16 @@
 #include "uc_log/printer/MessageLog.hpp"
 #include "uc_log/printer/RowFile.hpp"
 #include "uc_log/printer/SocketPortStatus.hpp"
+#include "uc_log/printer/WrittenLog.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <fmt/format.h>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -46,9 +49,27 @@ public:
     LogFiles(LogFiles const&)            = delete;
     LogFiles& operator=(LogFiles const&) = delete;
 
+    /// With flushOnlyWhenAsked: at the next flush() that wrote every row into the old file (while writes into it
+    /// fail, its rows wait for it there).
     void changeDir(std::string const& dir) {
         std::scoped_lock<std::mutex> const lock{mutex_};
+        if(byOwner_) {
+            nextDir_ = dir;
+            return;
+        }
         openUnlocked(dir);
+    }
+
+    /// The rows are written only by flush(), not every flushPeriod, a new directory taken only there, and rows a
+    /// failed write could not take wait for the next one (RowFile::keepWhileFailing): for an owner that keeps a place
+    /// beside the log file (uc_log/probe/PlaceKeeper.hpp) and stores it right behind each flush, beside the file
+    /// flush() names - no row the place covers is then missing in its file (rows behind the place may be there too)
+    /// (but rows dropped past RowFile::keptLimit while writes fail: said, and the place moves over them once a write
+    /// works). The owner flushes at least every flushPeriod.
+    void flushOnlyWhenAsked() {
+        std::scoped_lock<std::mutex> const lock{mutex_};
+        byOwner_ = true;
+        file_.keepWhileFailing();
     }
 
     void setEnabled(bool enabled) {
@@ -70,10 +91,20 @@ public:
         file_.row(row.str());   // written by the flusher, not per line: a syscall per line
     }
 
-    /// What the flusher does every flushPeriod; a failed write is said (printer/RowFile.hpp).
-    void flush() {
+    /// What the flusher does every flushPeriod; a failed write is said (printer/RowFile.hpp). Every row added so far
+    /// is in the log file then (rows added while the file is switched off or did not open are in none), and the next
+    /// one goes behind `size` of the file named - the new one, its header written, where a new directory was taken
+    /// here. nullopt: not every row is written.
+    std::optional<WrittenLog> flush() {
         std::scoped_lock<std::mutex> const lock{mutex_};
         if(auto const said = file_.flush()) { messages_.error(*said); }
+        if(!file_.allWritten()) { return std::nullopt; }
+        if(auto next = std::exchange(nextDir_, std::nullopt)) {
+            openUnlocked(*next);
+            if(auto const said = file_.flush()) { messages_.error(*said); }
+            if(!file_.allWritten()) { return std::nullopt; }
+        }
+        return WrittenLog{.file = path_, .size = file_.size(), .ahead = {}};
     }
 
 private:
@@ -99,17 +130,19 @@ private:
         }
     }
 
-    MessageLog&           messages_;
-    StatusF               status_;
-    mutable std::mutex    mutex_;
-    std::filesystem::path path_;
-    printer::RowFile      file_;
-    bool                  enabled_{true};
+    MessageLog&                messages_;
+    StatusF                    status_;
+    mutable std::mutex         mutex_;
+    std::filesystem::path      path_;
+    printer::RowFile           file_;
+    bool                       enabled_{true};
+    std::atomic<bool>          byOwner_{};   // flushOnlyWhenAsked
+    std::optional<std::string> nextDir_{};   // with it: changeDir's, for the next flush
     // last: it stops (and joins) before the members it flushes go
     Clock::Thread flusher_{[this](std::stop_token const& stop) {
         while(!stop.stop_requested()) {
             Clock::sleep_for(flushPeriod);
-            flush();
+            if(!byOwner_) { static_cast<void>(flush()); }
         }
     }};
 };

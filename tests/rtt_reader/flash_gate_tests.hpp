@@ -83,6 +83,47 @@ inline void flashNeverMapped() {
     }
 }
 
+// The rings' names lie in flash, and a session asks for them while the firmware is in its start-up, where it may write
+// its own flash: a read under way then can hang the flash interface for good. They come from the image the printer has;
+// the target's flash is read only for a name that is not in it.
+inline void namesFromTheImage() {
+    Scenario  s;
+    auto&     shared = s.shared;
+    FlashGate gate{shared};
+    for(bool const held : {true, false}) {
+        gate.put(FakeTransport::Shared::ssiWord + 4, 1);
+        gate.ssi(0x005f'0300);   // mapped: the gate alone would let the read through
+        shared.flashReads = 0;
+        std::atomic<int>           asked{0};
+        std::atomic<std::uint32_t> askedAt{0};
+        auto const                 constants
+          = [&](std::uint32_t address, std::size_t) -> std::optional<std::vector<std::byte>> {
+            askedAt = address;
+            ++asked;
+            if(!held) { return std::nullopt; }
+            return std::vector{std::byte{'l'},
+                               std::byte{'o'},
+                               std::byte{'g'}};   // the image ends there
+        };
+        auto r = makeReader(
+          gate.flashCheck,
+          {.block
+           = []() { return uc_log::printer::RttBlockInfo{FakeTransport::Shared::ramBase, 1}; },
+           .catalogText = "hello direct",
+           .image       = {.constants = constants},
+           .options     = {.flashReady = {{FakeTransport::Shared::ssiWord, 0x300, 0x300}}}});
+        CHECK(waitFor([&]() { return asked.load() >= 1; }, 6000ms), "names: the image is asked");
+        CHECK(askedAt.load() == FakeTransport::Shared::flashBase + 0x200, "names: for the ring's");
+        Clock::sleep_for(2000ms);
+        if(held) {
+            CHECK(shared.flashReads.load() == 0, "names: the image has them - no flash read");
+        } else {
+            CHECK(shared.flashReads.load() >= 1, "names: not in the image - read from the target");
+        }
+        r.reset();
+    }
+}
+
 inline void resetInTheCheck() {
     Scenario                    s;
     auto&                       shared = s.shared;
@@ -108,7 +149,8 @@ inline void resetInTheCheck() {
             std::scoped_lock<std::mutex> const lock{shared.mutex};
             shared.connected = false;
         }
-        auto const sessionStart = [&](uc_log::printer::DirectMemoryRead const& read) {
+        auto const sessionStart = [&](uc_log::printer::DirectMemoryRead const& read,
+                                      uc_log::printer::LeaveCheck const&) {
             if(done.load() != 0) { return; }
             for(int i = 0; i != 4; ++i) {
                 std::vector<std::byte> b(16);
@@ -132,7 +174,7 @@ inline void resetInTheCheck() {
         });
         {
             std::scoped_lock<std::mutex> const lock{shared.mutex};
-            shared.announce  = {uc_log::printer::announced_reset::magicValue, 0, 0, 0};
+            shared.announce  = {uc_log::host_rtt::announced_reset::magicValue, 0, 0, 0};
             shared.connected = true;
         }
         CHECK(waitFor([&]() { return done.load() >= 1; }, 6000ms),
@@ -166,13 +208,14 @@ inline void resetBeforeTheCheck() {
             std::scoped_lock<std::mutex> const lock{shared.mutex};
             shared.connected = false;
         }
-        auto const sessionStart = [&](uc_log::printer::DirectMemoryRead const& read) {
-            if(readsAtEnd.load() >= 0) { return; }
-            shared.coreWasReset = true;   // the reset lands right before the check reads
-            std::vector<std::byte> b(16);
-            static_cast<void>(read(FakeTransport::Shared::flashBase, b));
-            readsAtEnd = shared.flashReads.load();
-        };
+        auto const sessionStart
+          = [&](uc_log::printer::DirectMemoryRead const& read, uc_log::printer::LeaveCheck const&) {
+                if(readsAtEnd.load() >= 0) { return; }
+                shared.coreWasReset = true;   // the reset lands right before the check reads
+                std::vector<std::byte> b(16);
+                static_cast<void>(read(FakeTransport::Shared::flashBase, b));
+                readsAtEnd = shared.flashReads.load();
+            };
         auto r = makeReader(
           flashCheck,
           {.block
@@ -212,14 +255,15 @@ inline void armedAfterFlashReads() {
         {
             std::scoped_lock<std::mutex> const lock{shared.mutex};
             shared.connected = false;
-            shared.announce  = {uc_log::printer::announced_reset::magicValue, 0, 0, 0};
+            shared.announce  = {uc_log::host_rtt::announced_reset::magicValue, 0, 0, 0};
         }
-        auto const sessionStart = [&](uc_log::printer::DirectMemoryRead const& read) {
-            std::vector<std::byte> b(16);
-            static_cast<void>(read(FakeTransport::Shared::flashBase, b));
-            static_cast<void>(read(FakeTransport::Shared::flashBase + 0x1000, b));
-            ++done;
-        };
+        auto const sessionStart
+          = [&](uc_log::printer::DirectMemoryRead const& read, uc_log::printer::LeaveCheck const&) {
+                std::vector<std::byte> b(16);
+                static_cast<void>(read(FakeTransport::Shared::flashBase, b));
+                static_cast<void>(read(FakeTransport::Shared::flashBase + 0x1000, b));
+                ++done;
+            };
         auto r = makeReader(
           flashCheck,
           {
@@ -285,14 +329,228 @@ inline void flashWindowGate() {
     }
 }
 
+// A flash asked for while the session start's check reads another image does not wait for its end: the reader tells
+// the check to leave, begins no session on what it did not find out, and flashes. The gate's re-check the same, and
+// the wait for a flash that is not mapped.
+inline void flashLeavesTheCheck() {
+    Scenario          s;
+    auto&             shared = s.shared;
+    FlashGate         gate{shared};
+    Collected&        said = gate.flashCheck;
+    std::atomic<int>  checks{0};
+    std::atomic<bool> inCheck{false};
+    std::atomic<bool> inGate{false};
+    std::atomic<bool> gateLong{false};
+    std::atomic<int>  gateAskedFirst{0};   // the gate, while the first check is the last one made
+    // a check that goes on until something waits for the reader (bounded: a reader that never says so fails the case)
+    auto const untilLeft = [](uc_log::printer::LeaveCheck const& leave, std::atomic<bool>& in) {
+        in               = true;
+        auto const until = Clock::now() + 30s;
+        while(!leave() && Clock::now() < until) { Clock::sleep_for(5ms); }
+        in = false;
+    };
+    auto r = makeReader(
+      said,
+      {
+        .block = []() { return uc_log::printer::RttBlockInfo{FakeTransport::Shared::ramBase, 1}; },
+        .catalogText = "hello direct",
+        .image       = {.decodeGate =
+                          [&](uc_log::printer::DirectMemoryRead const&,
+                       uc_log::printer::LeaveCheck const& leave) {
+                        if(checks == 1) { ++gateAskedFirst; }
+                        if(gateLong) { untilLeft(leave, inGate); }
+                        return !gateLong;
+                          }, .onSessionStart =
+                          [&](uc_log::printer::DirectMemoryRead const&,
+                       uc_log::printer::LeaveCheck const& leave) {
+                        // the session the flash leaves behind has the build's image: a short check
+                        if(++checks == 1) { untilLeft(leave, inCheck); }
+                          }}
+    });
+    CHECK(waitFor([&] { return inCheck.load(); }, 4000ms), "leave: the check runs");
+    Clock::sleep_for(300ms);
+    CHECK(inCheck.load() && shared.flashes.load() == 0, "leave: and goes on while nothing waits");
+    auto const sessions = r->sessionCount();
+    auto       start    = Clock::now();
+    auto const flashed  = r->flashAndWait(20s);
+    CHECK(flashed.has_value() && shared.flashes.load() == 1 && Clock::now() - start < 10s,
+          "leave: a flash asked for in the check is made at once");
+    CHECK(r->sessionCount() == sessions + 1,
+          "leave: the check that was left began no session, the one behind the flash did");
+    CHECK(
+      gateAskedFirst == 0 && !said.anyMessageContains("not decoding"),
+      "leave: nothing is concluded from a check that was left: the gate not asked, nothing said");
+    // the gate closed behind a session start: its long check is left for a flash as well
+    gateLong = true;
+    r->resetTarget();
+    CHECK(waitFor([&] { return inGate.load(); }, 8000ms), "leave: the gate's check runs");
+    auto const before = shared.flashes.load();
+    start             = Clock::now();
+    r->flash();
+    CHECK(waitFor([&] { return shared.flashes.load() > before; }, 10s)
+            && Clock::now() - start < 10s,
+          "leave: a flash asked for in the gate's check is made at once");
+    gateLong = false;
+    r.reset();
+}
+
+inline void stopLeavesTheCheck() {
+    Scenario          s;
+    FlashGate         gate{s.shared};
+    std::atomic<bool> inCheck{false};
+    auto              r = makeReader(
+      gate.flashCheck,
+      {.block = []() { return uc_log::printer::RttBlockInfo{FakeTransport::Shared::ramBase, 1}; },
+       .catalogText = "hello direct",
+       .image       = {.onSessionStart = [&](uc_log::printer::DirectMemoryRead const&,
+                                             uc_log::printer::LeaveCheck const& leave) {
+           inCheck          = true;
+           auto const until = Clock::now() + 30s;
+           while(!leave() && Clock::now() < until) { Clock::sleep_for(5ms); }
+       }}});
+    CHECK(waitFor([&] { return inCheck.load(); }, 4000ms), "leave: the check runs");
+    auto const start = Clock::now();
+    r.reset();
+    CHECK(Clock::now() - start < 10s, "leave: the printer's stop does not wait for the check");
+}
+
+// The gate closed by a short check; its re-check then goes on for long - left for a flash too.
+inline void flashLeavesTheRecheck() {
+    Scenario          s;
+    auto&             shared = s.shared;
+    FlashGate         gate{shared};
+    std::atomic<int>  asked{0};
+    std::atomic<bool> inRecheck{false};
+    auto              r = makeReader(
+      gate.flashCheck,
+      {.block = []() { return uc_log::printer::RttBlockInfo{FakeTransport::Shared::ramBase, 1}; },
+       .catalogText = "hello direct",
+       .image       = {.decodeGate = [&](uc_log::printer::DirectMemoryRead const&,
+                                         uc_log::printer::LeaveCheck const& leave) {
+           if(shared.flashes != 0) { return true; }
+           if(++asked != 2) { return false; }
+           inRecheck        = true;
+           auto const until = Clock::now() + 30s;
+           while(!leave() && Clock::now() < until) { Clock::sleep_for(5ms); }
+           return false;
+       }}});
+    CHECK(waitFor([&] { return inRecheck.load(); }, 8000ms), "leave: the gate looks again");
+    auto const start = Clock::now();
+    r->flash();
+    CHECK(waitFor([&] { return shared.flashes.load() != 0; }, 10s) && Clock::now() - start < 10s,
+          "leave: a flash asked for in the gate's re-check is made at once");
+    r.reset();
+}
+
+inline void waitForTheFlashLeft(bool byTheGate) {
+    Scenario  s;
+    auto&     shared = s.shared;
+    FlashGate gate{shared};
+    gate.put(FakeTransport::Shared::ssiWord + 4,
+             0);   // not mapped: the first read waits 3 s for it
+    gate.ssi(0x005f'0300);
+    std::atomic<bool>         reading{false};
+    std::atomic<std::int64_t> tookMs{-1};
+    auto const                timed = [&](uc_log::printer::DirectMemoryRead const& read) {
+        if(tookMs.load() >= 0) { return; }
+        std::vector<std::byte> b(16);
+        auto const             start = Clock::now();
+        reading                      = true;
+        static_cast<void>(read(FakeTransport::Shared::flashBase, b));
+        tookMs
+          = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+    };
+    auto r = makeReader(
+      gate.flashCheck,
+      {
+        .block = []() { return uc_log::printer::RttBlockInfo{FakeTransport::Shared::ramBase, 1}; },
+        .catalogText = "hello direct",
+        .image       = {
+                       .decodeGate =
+            [&](uc_log::printer::DirectMemoryRead const& read, uc_log::printer::LeaveCheck const&) {
+                if(byTheGate) { timed(read); }
+                return true;
+            }, .onSessionStart =
+            [&](uc_log::printer::DirectMemoryRead const& read, uc_log::printer::LeaveCheck const&) {
+                if(!byTheGate) { timed(read); }
+            }},
+        .options = {.flashReady = {{FakeTransport::Shared::ssiWord, 0x300, 0x300},
+                                   {FakeTransport::Shared::ssiWord + 4, 0x1, 0x1}}}
+    });
+    CHECK(waitFor([&] { return reading.load(); }, 4000ms), "leave: the read waits for the flash");
+    r->flash();
+    CHECK(waitFor([&] { return tookMs.load() >= 0; }, 8000ms) && tookMs.load() < 2000,
+          "leave: a flash asked for ends the wait for the flash interface");
+    CHECK(!gate.flashCheck.anyToolContains("the flash is not mapped"),
+          "leave: and nothing is said of a flash that was not waited for");
+    gate.put(FakeTransport::Shared::ssiWord + 4, 1);
+    r.reset();
+}
+
+inline void flashLeavesTheWaitForTheFlash() {
+    waitForTheFlashLeft(false);
+    waitForTheFlashLeft(true);
+}
+
+// Whose files a session has is known once its check is through: the strings are asked for behind it and the gate, not
+// before. And a download that went through is told before the check behind it, one that failed is not.
+inline void stringsBehindTheCheck() {
+    Scenario                 s;
+    auto&                    shared = s.shared;
+    FlashGate                gate{shared};
+    std::mutex               orderMutex;
+    std::vector<std::string> order;
+    auto const               add = [&](std::string_view what) {
+        std::scoped_lock<std::mutex> const lock{orderMutex};
+        order.emplace_back(what);
+    };
+    auto const taken = [&] {
+        std::scoped_lock<std::mutex> const lock{orderMutex};
+        return std::exchange(order, {});
+    };
+    std::atomic<bool> open{true};
+    auto              r = makeReader(
+      gate.flashCheck,
+      {
+        .block = []() { return uc_log::printer::RttBlockInfo{FakeTransport::Shared::ramBase, 1}; },
+        .catalogText = "hello direct",
+        .onCatalog   = [&] { add("strings"); },
+        .image
+        = {.downloaded = [&] { add("downloaded"); },
+                       .decodeGate =
+             [&](uc_log::printer::DirectMemoryRead const&, uc_log::printer::LeaveCheck const&) {
+                 add("gate");
+                 return open.load();
+             }, .onSessionStart = [&](uc_log::printer::DirectMemoryRead const&,
+                       uc_log::printer::LeaveCheck const&) { add("check"); }}
+    });
+    CHECK(waitFor([&] { return r->sessionCount() == 1; }, 4000ms), "a session starts");
+    using Order = std::vector<std::string>;
+    CHECK((taken() == Order{"check", "gate", "strings"}), "the check, the gate, then the strings");
+    CHECK(r->flashAndWait(20s).has_value(), "a flash");
+    CHECK((taken() == Order{"downloaded", "check", "gate", "strings"}), "told before the check");
+    shared.flashFailures = 100;
+    CHECK(!r->flashAndWait(20s).has_value(), "a flash that fails");
+    CHECK(!std::ranges::contains(taken(), std::string{"downloaded"}), "is not told");
+    shared.flashFailures = 0;
+    r.reset();
+    static_cast<void>(taken());
+}
+
 // the cases in their order (rtt_reader_tests.cpp runs every file's table; CMakeLists.txt CASES lists them)
 inline constexpr std::array cases{
-  uc_log::test::Case{"flashReadyWaitsForMapping", flashReadyWaitsForMapping},
-  uc_log::test::Case{         "flashNeverMapped",          flashNeverMapped},
-  uc_log::test::Case{          "resetInTheCheck",           resetInTheCheck},
-  uc_log::test::Case{      "resetBeforeTheCheck",       resetBeforeTheCheck},
-  uc_log::test::Case{     "armedAfterFlashReads",      armedAfterFlashReads},
-  uc_log::test::Case{          "flashWindowGate",           flashWindowGate},
+  uc_log::test::Case{    "flashReadyWaitsForMapping",     flashReadyWaitsForMapping},
+  uc_log::test::Case{             "flashNeverMapped",              flashNeverMapped},
+  uc_log::test::Case{            "namesFromTheImage",             namesFromTheImage},
+  uc_log::test::Case{              "resetInTheCheck",               resetInTheCheck},
+  uc_log::test::Case{          "resetBeforeTheCheck",           resetBeforeTheCheck},
+  uc_log::test::Case{         "armedAfterFlashReads",          armedAfterFlashReads},
+  uc_log::test::Case{              "flashWindowGate",               flashWindowGate},
+  uc_log::test::Case{          "flashLeavesTheCheck",           flashLeavesTheCheck},
+  uc_log::test::Case{        "flashLeavesTheRecheck",         flashLeavesTheRecheck},
+  uc_log::test::Case{           "stopLeavesTheCheck",            stopLeavesTheCheck},
+  uc_log::test::Case{"flashLeavesTheWaitForTheFlash", flashLeavesTheWaitForTheFlash},
+  uc_log::test::Case{        "stringsBehindTheCheck",         stringsBehindTheCheck},
 };
 
 }   // namespace uc_log_test_rtt_reader::flash_gate

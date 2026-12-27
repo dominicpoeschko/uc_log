@@ -1,16 +1,16 @@
 #pragma once
 
 // The reader's side of the firmware's announced resets for one session (Kvasir_SDK Runtime/AnnouncedReset.hpp has the
-// firmware's side and the why, printer/AnnouncedReset.hpp the block): armed at the session start, armed again while the
+// firmware's side and the why, host_rtt/AnnouncedReset.hpp the block): armed at the session start, armed again while the
 // block was not there yet, polled by the read passes; a request is answered with the ack as the probe's last access,
-// and the probe then stays away for the pause the firmware asked for. Included only by JLinkRttReaderImpl.hpp.
+// and the probe then stays away for the pause the firmware asked for. Included only by RttReaderImpl.hpp.
 
 #include "uc_log/detail/Lifetimebound.hpp"
+#include "uc_log/host_rtt/AnnouncedReset.hpp"
 #include "uc_log/printer/AnnouncedReset.hpp"
 #include "uc_log/printer/Clock.hpp"
 #include "uc_log/printer/MessageLog.hpp"
 
-#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -27,10 +27,13 @@ class AnnouncedResets {
     using Clock = uc_log::printer::Clock;
 
 public:
-    using Block = uc_log::printer::announced_reset::Block;
+    using Block = uc_log::host_rtt::announced_reset::Block;
 
     // how often the armed block is read (the firmware waits >= 0.5 s for the ack)
     static constexpr auto poll = std::chrono::milliseconds{10};
+    // while the reader's passes read bytes: a read is a turn of a probe in front of its pump, and one in a burst puts a
+    // hole into a small ring (the reader's busyHaltPoll; still a tenth of the firmware's wait)
+    static constexpr auto busyPoll = std::chrono::milliseconds{50};
     // how often a session that found no block looks for it again, and how long a session start waits for it (a boot
     // copies .data a few ms after the reset)
     static constexpr auto armRetry = std::chrono::milliseconds{20};
@@ -66,16 +69,19 @@ public:
         nextArm_ = Clock::now() + armRetry;
     }
 
-    /// A request the firmware waits on, read every Poll from the armed block; armed again every armRetry while it is
-    /// not (the block was not there yet).
-    std::optional<Block> pendingRequest(TransportT& jlink) {
+    /// A request the firmware waits on, read every poll (busyPoll while `busy`) from the armed block; armed again every
+    /// armRetry while it is not (the block was not there yet).
+    std::optional<Block> pendingRequest(TransportT& jlink,
+                                        bool        busy = false) {
         if(address_ && !armedAt_ && Clock::now() >= nextArm_) {
             auto const at = *address_;
             nextArm_      = Clock::now() + armRetry;
             armedAt_      = arm(jlink, at, true);
         }
-        if(!armedAt_ || Clock::now() < nextPoll_) { return std::nullopt; }
-        nextPoll_        = Clock::now() + poll;
+        if(!armedAt_ || Clock::now() < lastPoll_ + (busy ? busyPoll : poll)) {
+            return std::nullopt;
+        }
+        lastPoll_        = Clock::now();
         auto const block = readBlock(jlink, *armedAt_);
         if(!block || !block->pending()) { return std::nullopt; }
         return block;
@@ -93,9 +99,7 @@ public:
 
     /// The pause `asked` gets (the firmware may ask for longer: a watchdog it lets run out), kept as pause().
     std::chrono::milliseconds takePause(Block const& asked) {
-        pause_ = std::clamp(std::chrono::milliseconds{asked.stayAwayMs()},
-                            uc_log::printer::announced_reset::printerPause,
-                            uc_log::printer::announced_reset::printerPauseMax);
+        pause_ = asked.pause();
         return pause_;
     }
 
@@ -105,14 +109,14 @@ public:
     void ack(TransportT&  jlink,
              Block const& asked) const {
         if(!armedAt_) { return; }
-        jlink.writeWord(*armedAt_ + uc_log::printer::announced_reset::ackOffset, asked.request);
+        jlink.writeWord(*armedAt_ + uc_log::host_rtt::announced_reset::ackOffset, asked.request);
     }
 
     /// A printer that goes disarms the block: a later reset of the firmware must not wait for it.
     void disarm(TransportT& jlink) const noexcept {
         if(!armedAt_) { return; }
         try {
-            jlink.writeWord(*armedAt_ + uc_log::printer::announced_reset::armedOffset, 0);
+            jlink.writeWord(*armedAt_ + uc_log::host_rtt::announced_reset::armedOffset, 0);
         } catch(
           std::
             exception const&) { /* ignored: a probe gone with the printer has nothing to disarm */
@@ -122,11 +126,11 @@ public:
 private:
     static std::optional<Block> readBlock(TransportT&   jlink,
                                           std::uint32_t address) {
-        std::array<std::byte, uc_log::printer::announced_reset::blockSize> raw{};
+        std::array<std::byte, uc_log::host_rtt::announced_reset::blockSize> raw{};
         try {
             jlink.readMemory(address, raw);
         } catch(std::exception const&) { return std::nullopt; }
-        return uc_log::printer::announced_reset::decode(raw);
+        return uc_log::host_rtt::announced_reset::decode(raw);
     }
 
     // The block's address once armed (the firmware then waits for our ack before resetting itself); nullopt: not
@@ -147,8 +151,8 @@ private:
             return std::nullopt;
         }
         try {
-            jlink.writeWord(address + uc_log::printer::announced_reset::armedOffset,
-                            uc_log::printer::announced_reset::hostArmed);
+            jlink.writeWord(address + uc_log::host_rtt::announced_reset::armedOffset,
+                            uc_log::host_rtt::announced_reset::hostArmed);
         } catch(std::exception const& e) {
             if(!retry) {
                 messages_.toolError(
@@ -168,9 +172,9 @@ private:
     MessageLog&                  messages_;
     std::optional<std::uint32_t> address_;
     std::optional<std::uint32_t> armedAt_;
-    Clock::time_point            nextPoll_{};
+    Clock::time_point            lastPoll_{};
     Clock::time_point            nextArm_{};
-    std::chrono::milliseconds    pause_{uc_log::printer::announced_reset::printerPause};
+    std::chrono::milliseconds    pause_{uc_log::host_rtt::announced_reset::printerPause};
 };
 
 }   // namespace uc_log::printer::reader

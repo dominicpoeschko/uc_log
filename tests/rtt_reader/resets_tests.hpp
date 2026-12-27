@@ -22,11 +22,12 @@ inline void resetsAndFlashes() {
     {
         std::atomic<int>      sessionStarts{0};
         std::atomic<unsigned> sessionByte{0};
-        auto const            sessionStart = [&](uc_log::printer::DirectMemoryRead const& read) {
-            std::array<std::byte, 1> b{};
-            if(read(0x20000042, b)) { sessionByte = std::to_integer<unsigned>(b[0]); }
-            ++sessionStarts;
-        };
+        auto const            sessionStart
+          = [&](uc_log::printer::DirectMemoryRead const& read, uc_log::printer::LeaveCheck const&) {
+                std::array<std::byte, 1> b{};
+                if(read(0x20000042, b)) { sessionByte = std::to_integer<unsigned>(b[0]); }
+                ++sessionStarts;
+            };
         ReaderUnderTest under{
           {.image = {.onSessionStart = sessionStart}, .options = {.preResetCommands = commands}}
         };
@@ -105,8 +106,10 @@ inline void resetsAndFlashes() {
                    ? uc_log::printer::RamImageStartResult{start}
                    : uc_log::printer::RamImageStartResult{std::unexpected{std::string{"no map"}}};
         };
-        ReaderUnderTest under{
-          {.image = {.ramImage = ramStart}, .options = {.preResetCommands = commands}}
+        std::atomic<int> downloads{0};
+        ReaderUnderTest  under{
+          {.image   = {.ramImage = ramStart, .downloaded = [&downloads] { ++downloads; }},
+           .options = {.preResetCommands = commands}}
         };
         [[maybe_unused]] Reader&    reader    = *under.reader;
         [[maybe_unused]] Collected& collected = under.said;
@@ -117,7 +120,7 @@ inline void resetsAndFlashes() {
         auto const flashesBefore   = shared.flashes.load();
         auto const sessionsRam     = reader.sessionCount();
         auto const ram             = reader.flashAndWait(8000ms);
-        CHECK(ram.has_value() && shared.ramFlashes.load() == 1,
+        CHECK(ram.has_value() && shared.ramFlashes.load() == 1 && downloads == 1,
               "a RAM image is loaded and started");
         CHECK(reader.sessionCount() > sessionsRam, "and its log comes back");
         CHECK(shared.resets.load() == ramResetsBefore && shared.flashes.load() == flashesBefore,
@@ -131,6 +134,7 @@ inline void resetsAndFlashes() {
         CHECK(ramReset.has_value() && shared.ramFlashes.load() == 2
                 && shared.resets.load() == ramResetsBefore,
               "a reset of a RAM image loads it again instead of a reset");
+        CHECK(downloads == 2, "what is on the target then is the hex file's image: told");
 
         // where it starts is unknown (no map symbol, no table in the hex): told, not tried
         mapped              = false;
@@ -141,7 +145,8 @@ inline void resetsAndFlashes() {
               "a reset says why at once");
         auto const noFlash = reader.flashAndWait(12000ms);
         CHECK(!noFlash && noFlash.error() == "no map", "so does a flash");
-        CHECK(shared.ramFlashes.load() == 2 && shared.resets.load() == ramResetsBefore,
+        CHECK(shared.ramFlashes.load() == 2 && shared.resets.load() == ramResetsBefore
+                && downloads == 2,
               "and neither touches the target");
         // the failed download ended the session
         CHECK(waitFor([&]() { return reader.getStatus().isRunning != 0; }, 5000ms),
@@ -244,12 +249,114 @@ inline void outsideResetStartsOver() {
     }
 }
 
+// The wait for the control block asks whether its answers are still of what is on the target: files that follow it (the
+// block of another build) end the wait where that block is - soon, a small ring is full a moment behind the boot.
+inline void answersFollowInTheWait() {
+    Scenario                   s;
+    auto&                      shared = s.shared;
+    std::atomic<std::uint32_t> blockAddress{0x20000100};
+    std::atomic<int>           asked{0};
+    std::atomic<int>           readable{0};
+    std::atomic<bool>          follows{false};
+    ReaderUnderTest            under{
+      {.block = [&] { return uc_log::printer::RttBlockInfo{blockAddress, 1}; },
+       .image = {.stillWaiting = [&](uc_log::printer::DirectMemoryRead const& read) {
+           std::array<std::byte, 4> word{};
+           if(read(FakeTransport::Shared::ramBase, word)) { ++readable; }
+           ++asked;
+           return follows && blockAddress.exchange(0x20000100) != 0x20000100;
+       }}}
+    };
+    Reader& reader = *under.reader;
+    shared.feed(makeFrame(0));
+    CHECK(waitFor([&] { return under.said.anyEntryContains("hello from target"); }, 3000ms),
+          "a session runs");
+    CHECK(asked == 0, "not asked in a session");
+    // the files are another build's: its block is where nothing is
+    blockAddress        = 0x20000300;
+    shared.coreWasReset = true;
+    CHECK(waitFor([&] { return asked >= 2; }, 8000ms), "asked again and again in the wait");
+    CHECK(under.said.anyMessageContains("control block at 0x20000300"),
+          "which is at their address");
+    CHECK(readable == asked, "with the target's memory to read");
+    auto const sessions = reader.sessionCount();
+    follows             = true;
+    CHECK(waitFor([&] { return reader.sessionCount() > sessions; }, 4000ms),
+          "the files of what is on the target: the session starts at their block");
+    // another tool's flashing of a build made anew, seen as a reset: its boot's log is waited for at the block of the
+    // build before, and there is nothing
+    blockAddress        = 0x20000300;
+    auto const before   = reader.sessionCount();
+    auto const start    = Clock::now();
+    shared.coreWasReset = true;
+    CHECK(waitFor([&] { return reader.sessionCount() > before; }, 4000ms)
+            && Clock::now() - start < 100ms,
+          "read a moment behind its reset, not at the next look at the target's health");
+}
+
+// The files that follow in the wait have the RTT epoch elsewhere too: the ended boot's stands at the old place for
+// good, and the word at the new one may have its value.
+inline void epochFollowsInTheWait() {
+    using Shared = FakeTransport::Shared;
+    Scenario                                 s;
+    auto&                                    shared   = s.shared;
+    static constexpr std::uint32_t           epochAt  = Shared::ramBase + 0xF0;
+    static constexpr std::uint32_t           movedTo  = Shared::ramBase + 0x800;
+    static constexpr std::uint32_t           movedWas = movedTo + 0xF0;
+    static constexpr std::array<RingSpec, 1> movedRing{
+      RingSpec{.buffer = movedTo + 0x100, .size = 256}
+    };
+    RamTarget         target{shared, 0xB00, oneKiBRing};
+    auto const        frame = makeFrame(0);
+    std::atomic<bool> moved{false};
+    std::atomic<bool> booted{false};
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        shared.ramReadDelay = 0ms;
+        shared.putRam(epochAt, 20);
+        target.rtt.produce(0, frame);
+    }
+    ReaderUnderTest under{
+      {.block = [&] { return uc_log::printer::RttBlockInfo{moved ? movedTo : Shared::ramBase, 1}; },
+       .catalogText = "hello direct",
+       .image       = {.rttEpoch = [&] { return std::optional{moved ? movedWas : epochAt}; },
+                       .stillWaiting =
+                         [&](uc_log::printer::DirectMemoryRead const&) {
+                       return booted && !moved.exchange(true);
+                         }}}
+    };
+    auto const lines = [&] {
+        std::scoped_lock<std::mutex> const lock{under.said.mutex};
+        return std::ranges::count_if(under.said.entries,
+                                     [](auto const& e) { return e.contains("hello direct"); });
+    };
+    CHECK(waitFor([&] { return lines() == 1; }, 4000ms), "a session runs");
+    shared.coreWasReset = true;
+    CHECK(
+      waitFor([&] { return under.said.anyMessageContains("waiting for the RTT control block"); },
+              4000ms),
+      "a reset: another epoch is waited for");
+    // another image boots: its block and its epoch elsewhere, the epoch of the ended boot's value
+    std::optional<FakeRttBlock> block;
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        block.emplace(target.memory, movedTo, movedRing);
+        shared.putRam(movedWas, 20);
+        block->produce(0, frame);
+    }
+    booted = true;
+    CHECK(waitFor([&] { return lines() == 2; }, 4000ms),
+          "its epoch is one of its own: the session starts at its block");
+    if(lines() != 2) { under.said.dump(); }
+    under.reader.reset();
+}
+
 inline void announcedReset() {
     Scenario s;
     auto&    shared = s.shared;
     {
         std::scoped_lock<std::mutex> const lock{shared.mutex};
-        shared.announce = {uc_log::printer::announced_reset::magicValue, 0, 0, 0};
+        shared.announce = {uc_log::host_rtt::announced_reset::magicValue, 0, 0, 0};
     }
     ReaderUnderTest             under{{.image = {.announcedReset = announceBlock}}};
     [[maybe_unused]] Reader&    reader    = *under.reader;
@@ -258,7 +365,7 @@ inline void announcedReset() {
     // a request drains the log, stops RTT, clears the control block id, writes the ack and closes
     // the session - and touches nothing until the pause is over, then connects again
     {
-        using namespace uc_log::printer::announced_reset;
+        using namespace uc_log::host_rtt::announced_reset;
         auto const sessions = reader.sessionCount();
         reader.resetJLink();
         auto const armed = [&]() {
@@ -326,7 +433,7 @@ inline void announcedReset() {
         CHECK(shared.constructions.load() == built, "no reconnect during the pause");
         CHECK(waitFor([&]() { return shared.constructions.load() > built && armed(); }, 3000ms),
               "connected again after the pause, and armed again");
-        CHECK(Clock::now() - ackedAt >= uc_log::printer::announced_reset::printerPause,
+        CHECK(Clock::now() - ackedAt >= uc_log::host_rtt::announced_reset::printerPause,
               "not before the pause is over");
         CHECK(!reader.isPausedForReset(), "the pause is over");
         shared.feed(makeFrame(0));
@@ -339,7 +446,7 @@ inline void lateAnswerDoesNotWriteNewBoot() {
     auto&    shared = s.shared;
     {   // armed by the first session, as the announced reset before it left the block
         std::scoped_lock<std::mutex> const lock{shared.mutex};
-        shared.announce = {uc_log::printer::announced_reset::magicValue, 0, 0, 0};
+        shared.announce = {uc_log::host_rtt::announced_reset::magicValue, 0, 0, 0};
     }
     ReaderUnderTest             under{{.image = {.announcedReset = announceBlock}}};
     [[maybe_unused]] Reader&    reader    = *under.reader;
@@ -348,7 +455,7 @@ inline void lateAnswerDoesNotWriteNewBoot() {
     // the firmware's bounded wait ran out: the chip has reset already. The printer must not write
     // into the new boot: a cleared id there would hide its control block from every session
     {
-        using namespace uc_log::printer::announced_reset;
+        using namespace uc_log::host_rtt::announced_reset;
         auto const armed = [&]() {
             std::scoped_lock<std::mutex> const lock{shared.mutex};
             return shared.announce[1] == hostArmed;
@@ -357,9 +464,9 @@ inline void lateAnswerDoesNotWriteNewBoot() {
         std::size_t writesBefore{};
         {
             std::scoped_lock<std::mutex> const lock{shared.mutex};
-            writesBefore           = shared.writes.size();
-            shared.gaveUpBeforeAck = true;
-            shared.announce[2]     = 2;
+            writesBefore            = shared.writes.size();
+            shared.gaveUpAfterReads = 1;
+            shared.announce[2]      = 2;
         }
         CHECK(
           waitFor(
@@ -387,12 +494,146 @@ inline void lateAnswerDoesNotWriteNewBoot() {
     }
 }
 
+// The firmware's ack wait runs out WHILE the printer drains the rings - after the look that found the request still
+// pending (a second core logging on during the announcing core's wait keeps a drain through a probe going past the
+// ~0.5-1 s bound; the printer then cleared the id of the NEW boot's
+// control block and acked into its block: "no RTT control block the probe can read", the boot passed unread). The
+// look before the writes finds the request gone: nothing is written into the new boot, and that is said.
+inline void answerAfterTheDrainDoesNotWriteNewBoot() {
+    Scenario s;
+    auto&    shared = s.shared;
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        shared.announce = {uc_log::host_rtt::announced_reset::magicValue, 0, 0, 0};
+    }
+    ReaderUnderTest             under{{.image = {.announcedReset = announceBlock}}};
+    [[maybe_unused]] Reader&    reader    = *under.reader;
+    [[maybe_unused]] Collected& collected = under.said;
+    using namespace uc_log::host_rtt::announced_reset;
+    auto const armed = [&]() {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        return shared.announce[1] == hostArmed;
+    };
+    CHECK(waitFor(armed, 3000ms), "armed");
+    std::size_t writesBefore{};
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        writesBefore            = shared.writes.size();
+        shared.gaveUpAfterReads = 2;   // the poll's read, the read before the drain: then the reset
+        shared.announce[2]      = 2;
+    }
+    CHECK(
+      waitFor([&]() { return collected.anyMessageContains("while the printer drained its rings"); },
+              3000ms),
+      "told that the reset came during the drain");
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        using Write = std::pair<std::uint32_t, std::uint32_t>;
+        auto const after
+          = std::ranges::subrange(shared.writes.begin() + static_cast<std::ptrdiff_t>(writesBefore),
+                                  shared.writes.end());
+        CHECK(std::ranges::find(after, Write{0x20000100U, 0U}) == after.end(),
+              "the new boot's control block keeps its id");
+        CHECK(std::ranges::find_if(after,
+                                   [](Write const& w) {
+                                       return w.first
+                                           == FakeTransport::Shared::announceAddress + 12;
+                                   })
+                == after.end(),
+              "no ack into the new boot's block");
+    }
+    CHECK(!collected.anyMessageContains("the target announced a reset: the probe stays off"),
+          "not said as an answered reset");
+    CHECK(waitFor(armed, 5000ms), "the next session arms the new boot's block");
+}
+
+// The firmware's wait for the ack runs out, the session ends as at a new boot ("did it before the printer
+// answered") - but the boot behind the reset has not set up its control block yet: the old boot's block and rings are
+// still in RAM, and the next session reads on in them. The record the session ended inside goes on there: its head,
+// left unfinished in the decoder at the end, goes in front of the next session's first bytes (the same RTT epoch).
+// Dropped, its tail came as "corrupted data" and the record - on a board a "N log records lost" row, 154 records
+// with it - was lost unsaid.
+inline void carriedAcrossAnnouncedReset(int              gaveUpAfterReads,
+                                        std::string_view said) {
+    Scenario                          s;
+    auto&                             shared   = s.shared;
+    constexpr std::uint32_t           block    = FakeTransport::Shared::ramBase;
+    constexpr std::uint32_t           ringSize = 256;
+    constexpr std::uint32_t           desc0    = block + 24;
+    constexpr std::uint32_t           ring0    = block + 0x100;
+    static constexpr std::uint32_t    epochAt  = block + 0xF0;
+    auto const                        frame    = makeFrame(0);
+    auto const                        fs       = static_cast<std::uint32_t>(frame.size());
+    constexpr std::array<RingSpec, 1> ring{
+      RingSpec{.buffer = ring0, .size = ringSize}
+    };
+    RamTarget target{shared, 0x100 + ringSize, ring};
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        shared.ramReadDelay = 0ms;
+        shared.putRam(epochAt, 20);
+        for(std::uint32_t i = 0; i != 2 * fs; ++i) { shared.ram[0x100 + i] = frame[i % fs]; }
+        shared.putRam(desc0 + 12, fs + fs / 2);   // one record and the head of the next
+        shared.putRam(desc0 + 16, 0);
+        shared.announce = {uc_log::host_rtt::announced_reset::magicValue, 0, 0, 0};
+    }
+    Collected carried;
+    auto      r = makeReader(carried,
+                             {
+                               .block = []() { return uc_log::printer::RttBlockInfo{block, 1}; },
+                               .catalogText = "hello direct",
+                               .image       = {.announcedReset = announceBlock, .rttEpoch = []() {
+                                        return std::optional<std::uint32_t>{epochAt};
+                                               }}
+    });
+    using namespace uc_log::host_rtt::announced_reset;
+    auto const armed = [&]() {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        return shared.announce[1] == hostArmed;
+    };
+    CHECK(waitFor([&]() { return carried.anyEntryContains("hello direct"); }, 4000ms)
+            && waitFor(armed, 3000ms),
+          "the first record, armed");
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        shared.gaveUpAfterReads = gaveUpAfterReads;
+        shared.announce[2]      = 2;
+    }
+    CHECK(waitFor([&]() { return carried.anyMessageContains(said); }, 3000ms),
+          "the session ends as at a reset that came first");
+    {   // the old boot's rest of the record: in its ring, which the next session reads on in (the epoch unchanged)
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        shared.putRam(desc0 + 12, 2 * fs);
+    }
+    auto const records = [&]() {
+        std::scoped_lock<std::mutex> const lock{carried.mutex};
+        return std::ranges::count_if(carried.entries, [](auto const& e) {
+            return e.find("hello direct") != std::string::npos;
+        });
+    };
+    CHECK(waitFor([&]() { return records() >= 2; }, 4000ms),
+          "the record the session ended inside is whole");
+    bool const clean = !carried.anyErrorContains("corrupted data")
+                    && !carried.anyErrorContains("damaged frame")
+                    && !carried.anyMessageContains("unfinished line dropped");
+    CHECK(clean, "nothing of it dropped");
+    if(!clean || records() < 2) { carried.dump(); }
+    r.reset();
+}
+
+// 1: the printer's first look finds the request pending, the one behind the drain does not; 2: the one behind the
+// close for the pause does not (the O15 path)
+inline void announcedResetCarriesUnfinishedRecord() {
+    carriedAcrossAnnouncedReset(1, "did it before the printer answered");
+    carriedAcrossAnnouncedReset(2, "did it while the printer drained its rings");
+}
+
 inline void lateArming() {
     Scenario s;
     auto&    shared = s.shared;
     {   // armed by the first session, as the announced reset before it left the block
         std::scoped_lock<std::mutex> const lock{shared.mutex};
-        shared.announce = {uc_log::printer::announced_reset::magicValue, 0, 0, 0};
+        shared.announce = {uc_log::host_rtt::announced_reset::magicValue, 0, 0, 0};
     }
     ReaderUnderTest             under{{.image = {.announcedReset = announceBlock}}};
     [[maybe_unused]] Reader&    reader    = *under.reader;
@@ -400,7 +641,7 @@ inline void lateArming() {
     CHECK(waitFor(
             [&]() {
                 std::scoped_lock<std::mutex> const lock{shared.mutex};
-                return shared.announce[1] == uc_log::printer::announced_reset::hostArmed;
+                return shared.announce[1] == uc_log::host_rtt::announced_reset::hostArmed;
             },
             3000ms),
           "late arming: the first session arms the block");
@@ -409,7 +650,7 @@ inline void lateArming() {
     // request afterwards is served as usual (on the RP2040 a reset the printer does not know of
     // ends in the Rescue DP, so a session must never stay unarmed)
     {
-        using namespace uc_log::printer::announced_reset;
+        using namespace uc_log::host_rtt::announced_reset;
         {
             std::scoped_lock<std::mutex> const lock{shared.mutex};
             shared.announce = {0, 0, 0, 0};
@@ -480,12 +721,12 @@ inline void aStopSignalEndsTheSession() {
         auto&    shared = s.shared;
         {
             std::scoped_lock<std::mutex> const lock{shared.mutex};
-            shared.announce = {uc_log::printer::announced_reset::magicValue, 0, 0, 0};
+            shared.announce = {uc_log::host_rtt::announced_reset::magicValue, 0, 0, 0};
         }
         ReaderUnderTest under{{.image = {.announcedReset = announceBlock}}};
         auto const      armed = [&]() {
             std::scoped_lock<std::mutex> const lock{shared.mutex};
-            return shared.announce[1] == uc_log::printer::announced_reset::hostArmed;
+            return shared.announce[1] == uc_log::host_rtt::announced_reset::hostArmed;
         };
         CHECK(waitFor(armed, 3000ms), "the session armed the block");
         uc_log::printer::StopSignals stop;
@@ -501,18 +742,25 @@ inline void aStopSignalEndsTheSession() {
                   "the block disarmed: the firmware's next reset does not wait");
         }
         CHECK(under.said.anyToolContains("the session ends"), "the session's end said");
-        CHECK(under.said.anyToolContains("stopped jlink"), "the J-Link closed");
+        CHECK(under.said.anyToolContains(fmt::format("stopped {}", FakeTransport::toolName)),
+              "the probe closed, said by the transport's name");
     }
 }
 
 // the cases in their order (rtt_reader_tests.cpp runs every file's table; CMakeLists.txt CASES lists them)
 inline constexpr std::array cases{
-  uc_log::test::Case{             "resetsAndFlashes",              resetsAndFlashes},
-  uc_log::test::Case{       "outsideResetStartsOver",        outsideResetStartsOver},
-  uc_log::test::Case{               "announcedReset",                announcedReset},
-  uc_log::test::Case{"lateAnswerDoesNotWriteNewBoot", lateAnswerDoesNotWriteNewBoot},
-  uc_log::test::Case{                   "lateArming",                    lateArming},
-  uc_log::test::Case{    "aStopSignalEndsTheSession",     aStopSignalEndsTheSession},
+  uc_log::test::Case{                      "resetsAndFlashes",resetsAndFlashes                                                              },
+  uc_log::test::Case{                "outsideResetStartsOver",        outsideResetStartsOver},
+  uc_log::test::Case{                "answersFollowInTheWait",        answersFollowInTheWait},
+  uc_log::test::Case{                 "epochFollowsInTheWait",         epochFollowsInTheWait},
+  uc_log::test::Case{                        "announcedReset",                announcedReset},
+  uc_log::test::Case{         "lateAnswerDoesNotWriteNewBoot", lateAnswerDoesNotWriteNewBoot},
+  uc_log::test::Case{"answerAfterTheDrainDoesNotWriteNewBoot",
+                     answerAfterTheDrainDoesNotWriteNewBoot                                 },
+  uc_log::test::Case{ "announcedResetCarriesUnfinishedRecord",
+                     announcedResetCarriesUnfinishedRecord                                  },
+  uc_log::test::Case{                            "lateArming",                    lateArming},
+  uc_log::test::Case{             "aStopSignalEndsTheSession",     aStopSignalEndsTheSession},
 };
 
 }   // namespace uc_log_test_rtt_reader::resets

@@ -53,11 +53,12 @@ bool App::OnEvent(::rtxui::Event event) {
             return ComponentBase::OnEvent(event);
         }
         if(panel_ == Tab::metrics && metricsKey(*k)) { return true; }
+        if(panel_ == Tab::profile && profileKey(*k)) { return true; }
         if(panel_ == Tab::inspect
            && (k->special() == Keyboard::ArrowLeft || k->special() == Keyboard::ArrowRight))
         {
             // the inspect pages, as the metrics' ranges
-            auto const n    = std::size_t{3};
+            auto const n    = std::size_t{2};
             auto const at   = static_cast<std::size_t>(pages_.inspect);
             auto const next = k->special() == Keyboard::ArrowLeft ? (at + n - 1) % n : (at + 1) % n;
             pages_.inspect  = static_cast<InspectPage>(next);

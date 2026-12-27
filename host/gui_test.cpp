@@ -304,5 +304,5 @@ int main(int    argc,
         }
     });
 
-    return gui.run(reader, "make", "", "board-a");
+    return gui.run(reader, "make", {.host = {}, .probe = "board-a"});
 }

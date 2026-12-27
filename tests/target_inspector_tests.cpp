@@ -1,11 +1,13 @@
 // The TUI's target inspectors: map symbols (lld and GNU ld), the record decoders, and the worker
-// against a fake target - what kvasir_bench.py crash/ub/stack/trace/peek/profile/panic read.
+// against a fake target - what kvasir_bench.py crash/ub/stack/trace/peek/profile/panic read; the profile through a
+// fake transport's ProfileStart / ProfilePoll / ProfileStop.
 #include "support/Check.hpp"
 #include "support/FakeTargetPort.hpp"
 #include "uc_log/printer/Clock.hpp"
 #include "uc_log/printer/HaltCapture.hpp"
 #include "uc_log/printer/MapFacts.hpp"
 #include "uc_log/printer/MapSymbols.hpp"
+#include "uc_log/printer/Profile.hpp"
 #include "uc_log/printer/TargetInspector.hpp"
 #include "uc_log/printer/TargetOp.hpp"
 #include "uc_log/printer/TargetRecords.hpp"
@@ -14,6 +16,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -221,7 +224,6 @@ struct FakeTarget {
     std::map<std::uint32_t, std::byte>     bytes;
     std::map<std::uint32_t, std::uint32_t> regs;   // J-Link register indices
     bool                                   halted{};
-    std::uint32_t                          pcsr{0x100001f0U};
     std::atomic<int>                       calls{0};
     std::atomic<int>                       ramWrites{0};
 
@@ -276,7 +278,6 @@ struct FakeTarget {
                 if((address >> 28) == 2U) { ++ramWrites; }
                 setWord(address, w->value);
             }
-            if(address == 0xE000101CU) { setWord(address, halted ? 0xFFFFFFFFU : pcsr); }
             std::vector<std::byte> d;
             auto const             n = w != nullptr ? 4U : r->size;
             for(std::uint32_t i = 0; i != n; ++i) { d.push_back(bytes[address + i]); }
@@ -311,9 +312,11 @@ struct FakeTarget {
     }
 };
 
+// within 3 s of the virtual time, or `tries` x 10 ms
 template<typename F>
-bool eventually(F&& f) {
-    for(int i = 0; i != 300; ++i) {
+bool eventually(F&& f,
+                int tries = 300) {
+    for(int i = 0; i != tries; ++i) {
         if(f()) { return true; }
         uc_log::printer::Clock::sleep_for(std::chrono::milliseconds{10});
     }
@@ -362,7 +365,7 @@ void inspectorTests() {
     { std::ofstream{mapPath} << lldMap; }
     uc_log::printer::MapFacts mapFacts{mapPath};
     FakeTarget                target;
-    // a probe round trip: the profile samples back to back, and the virtual time moves only while the threads wait
+    // a probe round trip: the virtual time moves only while the threads wait
     uc_log::test::FakeTargetPort port{[&](std::span<TargetOp const> ops) {
         uc_log::printer::Clock::sleep_for(std::chrono::milliseconds{1});
         return target.access(ops);
@@ -494,18 +497,6 @@ void inspectorTests() {
           }),
           "watch sees a change");
 
-    // profile: every sample in ResetISR
-    target.put(0xE000EDFCU, words({1U << 24}));
-    inspector.startProfile();
-    CHECK(eventually([&] {
-              auto const p = inspector.snapshot();
-              return !p.profile.empty() && p.profileSamples >= 128;
-          }),
-          "profile samples");
-    inspector.stopProfile();
-    s = inspector.snapshot();
-    CHECK(s.profile.front().name == "ResetISR" && s.profileError.empty(), "profile ranks ResetISR");
-
     // panic: halt, R0 = cause, xPSR without IT/ICI, PC = raise, resume
     target.regs[16] = 0x0100'2800U;   // a halt inside an IT block
     target.regs[15] = 0x1000'01f0U;   // ... at this PC
@@ -616,6 +607,271 @@ void inspectorTests() {
     std::filesystem::remove_all(dir);
 }
 
+// A transport's profile as the inspector meets it: begun by a ProfileStart, running for `pollsRunning` polls, until a
+// ProfileStop, for ever, or gone with its session; then ended with the same counts for each core asked (none named:
+// core 0) - 6 in ResetISR, 2 in onIsr(), 1 in no function, 1 without an address. Memory reads answer zeros. Every
+// profile op is counted, and a poll behind the end; `onEnd` runs in the poll that answers the end.
+struct ProfileTransport {
+    enum class Ends : std::uint8_t { afterPolls, whenStopped, never, withItsSession };
+
+    std::mutex                             mutex;
+    Ends                                   ends{Ends::afterPolls};
+    int                                    pollsRunning{3};
+    bool                                   byItself{};
+    std::string                            refuseStart;   // not empty: a start is refused with it
+    bool                                   pollFails{};
+    std::optional<target_op::ProfileStart> started;
+    target_op::ProfileStart                lastStart{};
+    int                                    starts{};
+    int                                    polls{};   // of the profile begun last
+    int                                    stops{};
+    int                                    pollsBehind{};   // polls when no profile was there
+    std::function<void()>                  onEnd;
+
+    uc_log::printer::TargetPort::Result access(std::span<TargetOp const> ops) {
+        namespace to = uc_log::printer::target_op;
+        std::scoped_lock<std::mutex> const  lock{mutex};
+        std::vector<std::vector<std::byte>> out;
+        for(auto const& op : ops) {
+            if(auto const* r = std::get_if<to::Read>(&op)) {
+                out.emplace_back(r->size, std::byte{0});
+            } else if(std::holds_alternative<to::WriteWord>(op)) {
+                out.emplace_back(4, std::byte{0});
+            } else if(auto const* start = std::get_if<to::ProfileStart>(&op)) {
+                if(!refuseStart.empty()) { return std::unexpected{refuseStart}; }
+                started   = *start;
+                lastStart = *start;
+                ++starts;
+                polls = 0;
+                stops = 0;
+                out.emplace_back();
+            } else if(std::holds_alternative<to::ProfilePoll>(op)) {
+                if(pollFails) {
+                    return std::unexpected{std::string{"timed out: is the target connected?"}};
+                }
+                out.push_back(profileBytes(poll()));
+            } else if(std::holds_alternative<to::ProfileStop>(op)) {
+                ++stops;
+                out.emplace_back();
+            } else {
+                return std::unexpected{std::string{"not in this test"}};
+            }
+        }
+        return out;
+    }
+
+    Profile poll() {
+        if(!started) {
+            ++pollsBehind;
+            return Profile{};
+        }
+        ++polls;
+        if(ends == Ends::withItsSession && polls > 1) {
+            started.reset();
+            return Profile{};
+        }
+        bool const over = ends == Ends::afterPolls  ? polls > pollsRunning
+                        : ends == Ends::whenStopped ? stops != 0
+                                                    : false;
+        if(!over) { return Profile{.state = Profile::State::running, .byItself = byItself}; }
+        if(onEnd) { onEnd(); }
+        Profile done{.state    = Profile::State::ended,
+                     .byItself = byItself,
+                     .lasted   = started->duration,
+                     .cores    = {}};
+        for(std::uint8_t core = 0; core != 8; ++core) {
+            if(started->cores == 0 ? core != 0 : (started->cores & (1U << core)) == 0) { continue; }
+            ProfileCore sum{.core = core, .none = 1};
+            sum.count(0x100001e9U + 0x10, 6);   // ResetISR, the Thumb bit with it
+            sum.count(0x100001c6U, 2);          // onIsr()
+            sum.count(0x30000000U, 1);          // no function
+            sum.samples = sum.none + sum.counted();
+            done.cores.push_back(std::move(sum));
+        }
+        started.reset();
+        return done;
+    }
+
+    template<typename F>
+    auto with(F&& f) {
+        std::scoped_lock<std::mutex> const lock{mutex};
+        return std::forward<F>(f)();
+    }
+};
+
+void profileTests() {
+    auto const dir = std::filesystem::temp_directory_path()
+                   / ("uc_log_inspector_profile_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    auto const mapPath = (dir / "fw.map").string();
+    { std::ofstream{mapPath} << lldMap; }
+    uc_log::printer::MapFacts mapFacts{mapPath};
+    ProfileTransport          fake;
+    // a probe round trip: the virtual time moves only while the threads wait
+    uc_log::test::FakeTargetPort port{[&](std::span<TargetOp const> ops) {
+        uc_log::printer::Clock::sleep_for(std::chrono::milliseconds{1});
+        return fake.access(ops);
+    }};
+    using Ends       = ProfileTransport::Ends;
+    auto const hooks = TargetInspector::Hooks{.target  = &port,
+                                              .map     = [&] { return mapFacts.get()->map; },
+                                              .changed = [] {},
+                                              .note    = [](std::string_view) {}};
+    auto const ms    = [](int n) { return std::chrono::milliseconds{n}; };
+    {
+        TargetInspector inspector{hooks};
+        auto const      snap = [&] { return inspector.snapshot().profile; };
+        CHECK(eventually([&] { return inspector.snapshot().symbolCount != 0; }), "the map read");
+
+        // no session: not started, said
+        port.updateLink([](auto& link) { link.isRunning = 0; });
+        CHECK(inspector.startProfile({.cores = 0, .duration = ms(50)}).empty(), "a start is taken");
+        CHECK(eventually([&] { return !snap().error.empty(); })
+                && snap().error.contains("not started: no target session") && !snap().running
+                && fake.with([&] { return fake.starts; }) == 0,
+              "no session: the start is refused in the page, nothing reaches the transport");
+        port.updateLink([](auto& link) { link.isRunning = 1; });
+
+        // a transport that refuses: its words in the page
+        fake.with([&] { fake.refuseStart = "a profile runs already"; });
+        CHECK(inspector.startProfile({.cores = 0, .duration = ms(50)}).empty(), "taken again");
+        CHECK(eventually([&] { return snap().error.contains("a profile runs already"); })
+                && snap().error.starts_with("not started: ") && !snap().running && !snap().result
+                && fake.with([&] { return fake.polls; }) == 0,
+              "refused by the transport: said, nothing polled");
+        fake.with([&] { fake.refuseStart.clear(); });
+
+        // a profile read by read: polled until it ends, then ranked by the map
+        CHECK(inspector.startProfile({.cores = 0, .duration = ms(50)}).empty(), "a profile starts");
+        CHECK(eventually([&] { return snap().result.has_value(); }), "it ends");
+        auto run = snap();
+        CHECK(run.error.empty() && !run.running && !run.endedEarly
+                && run.resultRequest.duration == ms(50)
+                && uc_log::test::need(run.result, "the result").views.size() == 1 && fake.with([&] {
+                       return fake.lastStart.cores == 0 && fake.lastStart.duration == ms(50)
+                           && fake.polls == 4 && fake.stops == 0;
+                   }),
+              "the start as asked, polled until it ended: no stop needed");
+        auto const& view = uc_log::test::need(run.result, "the result").views[0];
+        CHECK(view.functions.size() == 3 && view.functions[0].name == "ResetISR"
+                && view.functions[0].samples == 6
+                && view.functions[1].name == "Kvasir::Nvic::DefaultIsrs::onIsr()"
+                && view.functions[2].name.empty() && view.none == 1 && view.samples == 10,
+              "ranked by the map's functions, the samples in none as a row of their own");
+        uc_log::printer::Clock::sleep_for(ms(300));
+        CHECK(fake.with([&] { return fake.pollsBehind; }) == 0,
+              "an ended profile is not looked at again");
+
+        // a rebuilt image: the last result ranked anew by the new map, from the counts it kept
+        {
+            std::string text{lldMap};
+            text.replace(text.find("                 ResetISR\n"),
+                         std::string_view{"                 ResetISR\n"}.size(),
+                         "                 Reset_Handler\n");
+            uc_log::printer::Clock::sleep_for(ms(20));
+            std::ofstream{mapPath} << text;
+            // a second after the rewrite's own time stamp (not the real clock's now): differs from the first map's
+            std::filesystem::last_write_time(mapPath,
+                                             std::filesystem::last_write_time(mapPath)
+                                               + std::chrono::seconds{1});
+        }
+        CHECK(
+          eventually([&] {
+              auto const r = snap().result;
+              return r && r->views[0].functions[0].name == "Reset_Handler";
+          }) && uc_log::test::need(snap().result, "the result").views[0].functions[0].samples == 6,
+          "a new map: the last result's functions by its names");
+        { std::ofstream{mapPath} << lldMap; }
+        std::filesystem::last_write_time(mapPath,
+                                         std::filesystem::last_write_time(mapPath)
+                                           + std::chrono::seconds{2});
+        CHECK(eventually([&] { return snap().result->views[0].functions[0].name == "ResetISR"; }),
+              "and back");
+
+        // Cancel pressed as the profile ends by itself: no stop goes out, it is a profile of its whole time
+        fake.with([&] {
+            fake.pollsRunning = 1;
+            fake.onEnd        = [&] { inspector.stopProfile(); };
+        });
+        CHECK(inspector.startProfile({.cores = 0, .duration = ms(50)}).empty()
+                && eventually([&] { return snap().result.has_value(); }),
+              "a profile whose end meets a Cancel");
+        CHECK(!snap().endedEarly && fake.with([&] { return fake.stops; }) == 0,
+              "ended by itself before the Cancel's stop: not cancelled");
+        fake.with([&] {
+            fake.pollsRunning = 3;
+            fake.onEnd        = nullptr;
+        });
+
+        // one that runs until stopped, by the probe itself: a second start refused, Cancel ends it
+        fake.with([&] {
+            fake.ends     = Ends::whenStopped;
+            fake.byItself = true;
+        });
+        auto const t0     = uc_log::printer::Clock::now();
+        auto const starts = fake.with([&] { return fake.starts; });
+        CHECK(inspector.startProfile({.cores = 3, .duration = std::chrono::seconds{10}}).empty()
+                && eventually([&] { return snap().running && snap().byItself; }),
+              "two cores for 10 s: running, by the probe itself");
+        CHECK(!snap().result, "a new start drops the last result");
+        CHECK(inspector.startProfile({.cores = 0, .duration = ms(50)}).contains("runs already")
+                && fake.with([&] { return fake.starts; }) == starts + 1,
+              "a second start while one runs: refused, the transport never sees it");
+        inspector.stopProfile();
+        CHECK(eventually([&] { return snap().result.has_value(); }), "Cancel: it ends");
+        run = snap();
+        CHECK(run.endedEarly && !run.running
+                && uc_log::test::need(run.result, "the result").views.size() == 3
+                && !uc_log::test::need(run.result, "the result").views[0].core
+                && uc_log::test::need(run.result, "the result").views[0].samples == 20
+                && fake.with([&] { return fake.stops; }) == 1
+                && uc_log::printer::Clock::now() - t0 < std::chrono::seconds{1},
+              "a ProfileStop, once; what was sampled is the result, all cores together first; long "
+              "before its "
+              "time");
+        uc_log::printer::Clock::sleep_for(ms(300));
+        CHECK(fake.with([&] { return fake.pollsBehind; }) == 0, "and nothing polled after it");
+
+        // a target that stops answering: said, and the profile is not left running for nobody
+        fake.with([&] { fake.pollFails = true; });
+        CHECK(inspector.startProfile({.cores = 0, .duration = ms(50)}).empty()
+                && eventually([&] { return !snap().error.empty(); }),
+              "a poll that fails ends it");
+        CHECK(snap().error == "timed out: is the target connected?" && !snap().running
+                && !snap().result && fake.with([&] { return fake.stops; }) == 1,
+              "its words in the page, a stop behind it");
+        fake.with([&] { fake.pollFails = false; });
+
+        // gone with its session (a reset)
+        fake.with([&] { fake.ends = Ends::withItsSession; });
+        CHECK(inspector.startProfile({.cores = 0, .duration = ms(50)}).empty() && eventually([&] {
+                  return snap().error.contains("ended with the connection it ran on");
+              }) && !snap().running,
+              "a profile gone with its session: said");
+
+        // one that never ends: stopped behind its time and the grace, given up the grace after
+        fake.with([&] { fake.ends = Ends::never; });
+        CHECK(inspector.startProfile({.cores = 0, .duration = ms(100)}).empty()
+                && eventually([&] { return !snap().error.empty(); }, 800),
+              "a profile that does not end");
+        CHECK(snap().error == profileNotEnded && !snap().running
+                && fake.with([&] { return fake.stops; }) == 1,
+              "stopped once, then given up: said");
+
+        inspector.clearProfile();
+        CHECK(!snap().result && snap().error.empty(), "Clear: the last result and error go");
+
+        // a profile left running when the inspector goes
+        fake.with([&] { fake.ends = Ends::whenStopped; });
+        CHECK(inspector.startProfile({.cores = 0, .duration = std::chrono::seconds{10}}).empty()
+                && eventually([&] { return snap().running; }),
+              "running as the inspector goes");
+    }
+    CHECK(fake.with([&] { return fake.stops; }) == 1,
+          "the inspector's end stops it: nobody's otherwise");
+    std::filesystem::remove_all(dir);
+}
+
 // The ring on the trace page: the constant `descriptor` found next to `storage` by name, the count re-read at the
 // storage's start, the records wrapped around the capacity.
 void ringDescriptorTests() {
@@ -637,7 +893,7 @@ void ringDescriptorTests() {
     { std::ofstream{mapPath} << map; }
     uc_log::printer::MapFacts mapFacts{mapPath};
     FakeTarget                target;
-    // a probe round trip: the profile samples back to back, and the virtual time moves only while the threads wait
+    // a probe round trip: the virtual time moves only while the threads wait
     uc_log::test::FakeTargetPort port{[&](std::span<TargetOp const> ops) {
         uc_log::printer::Clock::sleep_for(std::chrono::milliseconds{1});
         return target.access(ops);
@@ -688,6 +944,7 @@ int main(int    argc,
                                {        "recordTests",         recordTests},
                                {   "symbolMatchTests",    symbolMatchTests},
                                {     "inspectorTests",      inspectorTests},
+                               {       "profileTests",        profileTests},
                                {"ringDescriptorTests", ringDescriptorTests},
     });
 }

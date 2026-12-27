@@ -119,6 +119,8 @@ public:
             auto&      w = watched_[i];
             auto const r = rings[i];
             if(i == noRing) {
+                // (a count that went back: the target booted again, and counts from 0)
+                if(r.lost < w.toldNoRing) { w.toldNoRing = 0; }
                 if(r.lost > w.toldNoRing) {
                     out.push_back(
                       fmt::format("{} log record{} from an interrupt level that has no RTT ring (a "

@@ -1,7 +1,7 @@
 # Fuzzers of the printer's control socket and its RTT stream
 
 Everything reaching `control.sock` is untrusted: a client's request lines, and the target's log
-text through the streams; so is every byte the printer reads over RTT. Four libFuzzer harnesses
+text through the streams; so is every byte the printer reads over RTT. Five libFuzzer harnesses
 (ASan + UBSan; `UC_LOG_BUILD_FUZZERS`, on by default when the compiler ships libFuzzer):
 
 | fuzzer | input | holds |
@@ -10,8 +10,9 @@ text through the streams; so is every byte the printer reads over RTT. Four libF
 | `event` | a message as RTT delivers it | the same for every event line from `LogEntry`'s parser, `toLogLine`, `toMetricSamples`, `toStatusMessage` |
 | `session` | first byte: chunk size and whether the client reads back; rest: bytes | a real `ControlServer` on a unix socket, fed in chunks, the client hanging up or half-closing: every line back is JSON, and a fresh client's `ping` is answered within 10 s afterwards |
 | `rtt_stream` | first byte: seeds the piece sizes, odd puts a run of valid frames first; rest: the stream | `RttChannel` + remote_fmt's parser over the stream in arbitrary pieces: every decoded message fits a line, the buffer stays within `maxBufferSize`, and after the stream ends no frame start survives the resync |
+| `probe_session` | first byte: seeds the piece sizes and the output-room gate, odd puts a preamble and whole frames first; rest: the bytes | a debug probe's `ServerSession` (uc_log/probe/Session.hpp) on its static containers, control and stream channel: an inbox never holds more than its storage, a greeting once decided stays, `noRoom` takes nothing, `needMore` wants more than is there, nothing after `notProtocol` |
 
-A longer run: `just fuzz <name> [seconds]` (`request`, `event`, `session` or `rtt_stream`; it builds the clang tree
+A longer run: `just fuzz <name> [seconds]` (`request`, `event`, `session`, `rtt_stream` or `probe_session`; it builds the clang tree
 `build/clang` first), or by hand:
 
 ```sh
@@ -23,8 +24,8 @@ $b/uc_log_fuzz_control_request -max_total_time=300 -timeout=30 -dict=tests/fuzz/
     $b/fuzz_corpus/request $b/fuzz_seeds/request tests/fuzz/regressions/request
 ```
 
-`rtt_stream` takes no dictionary (its input is a byte stream), and its `regressions/rtt_stream/` exists only once a
-run has found something (ctest and `just fuzz` leave a missing one out).
+`rtt_stream` and `probe_session` take no dictionary and no seeds (their input is a byte stream), and their
+`regressions/<name>/` exists only once a run has found something (ctest and `just fuzz` leave a missing one out).
 
 ctest runs each for a fixed number of inputs (20 000) with `-seed=1 -use_cmp=0`, never for a time - the session
 fuzzer only replays its corpus there (`-runs=0`: its coverage includes the server's threads, whose interleaving

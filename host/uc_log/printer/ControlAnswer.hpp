@@ -11,10 +11,12 @@
 #include "uc_log/printer/CortexM.hpp"
 #include "uc_log/printer/Le32.hpp"
 #include "uc_log/printer/PanicRaise.hpp"
+#include "uc_log/printer/Profile.hpp"
 #include "uc_log/printer/RecordReader.hpp"
 #include "uc_log/printer/TargetOp.hpp"
 #include "uc_log/printer/TargetPort.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -22,6 +24,7 @@
 #include <expected>
 #include <fmt/format.h>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -178,6 +181,67 @@ namespace Detail {
         return out;
     }
 
+    /// How long a transport that waits by itself waits at a time: the reader's thread is with it for as long, and no
+    /// log is read.
+    inline constexpr std::chrono::milliseconds waitSlice{10};
+
+    // A wait on a transport that waits by itself, slice by slice. The transport looks at the value far more often
+    // than a read a round trip could; the deadline, the cancel and the first value are kept here. A `changed` goes on
+    // as "not the first value": the first look of a later slice is a later value. What is still missed is a value
+    // that changes and changes back between two slices.
+    inline control::Answer waitOnTransport(control::Wait const&         w,
+                                           ControlTarget const&         t,
+                                           std::function<bool()> const& cancelled,
+                                           std::uint64_t                mask,
+                                           std::uint64_t                value) {
+        using control::Condition;
+        auto const                   start   = steadyMicros(t);
+        auto const                   timeout = std::int64_t{w.timeoutMs} * 1000;
+        std::optional<std::uint64_t> first;
+        while(true) {
+            auto const what = [&] {
+                switch(w.condition) {
+                case Condition::changed:
+                    return first ? target_op::WaitFor::notEqual : target_op::WaitFor::changed;
+                case Condition::eq: return target_op::WaitFor::equal;
+                case Condition::ne: return target_op::WaitFor::notEqual;
+                case Condition::lt: return target_op::WaitFor::below;
+                case Condition::gt: return target_op::WaitFor::above;
+                }
+                return target_op::WaitFor::changed;
+            }();
+            auto const left = std::chrono::microseconds{
+              std::max<std::int64_t>(timeout - (steadyMicros(t) - start), 0)};
+            auto const result
+              = run(t,
+                    {
+                      target_op::Wait{
+                                      .address = w.piece.address,
+                                      .size    = w.piece.size,
+                                      .mask    = mask,
+                                      .what    = what,
+                                      .value   = w.condition == Condition::changed ? first.value_or(0) : value,
+                                      .most    = std::min(waitSlice,
+                                      std::chrono::ceil<std::chrono::milliseconds>(left))}
+            });
+            if(!result) { return error(result.error()); }
+            auto const waited
+              = result->empty() ? std::nullopt : target_op::waitedOf(result->front());
+            if(!waited) { return error("wait: the transport answered what is no wait's answer"); }
+            if(!first) { first = waited->first; }
+            auto const now = steadyMicros(t) - start;
+            if(waited->met || now >= timeout || (t.stop != nullptr && *t.stop)
+               || (cancelled && cancelled()))
+            {
+                return control::WaitAnswer{.hit      = waited->met,
+                                           .unixUs   = unixMicros(t),
+                                           .waitedUs = now,
+                                           .first    = *first,
+                                           .last     = waited->last};
+            }
+        }
+    }
+
     inline control::Answer answer(control::Wait const&         w,
                                   ControlTarget const&         t,
                                   std::function<bool()> const& cancelled = {}) {
@@ -194,6 +258,7 @@ namespace Detail {
         if(t.target == nullptr) { return error("no target here"); }
         std::uint64_t const mask  = w.mask.value_or(~std::uint64_t{});
         std::uint64_t const value = w.value.value_or(0) & mask;
+        if(t.target->waitsByItself()) { return waitOnTransport(w, t, cancelled, mask, value); }
 
         // paced on the printer's clock only: a target with a clock of its own (steadyMicros) has its own time
         auto       nextSample = Clock::now();
@@ -390,6 +455,90 @@ namespace Detail {
     inline control::Answer answer(control::Subscribe const&,
                                   ControlTarget const&) {
         return error("subscribe: only on a connection to the server");
+    }
+
+    inline control::SampleAnswer sampleAnswer(Profile const&               profile,
+                                              std::optional<std::uint32_t> top,
+                                              std::int64_t                 unixUs) {
+        control::SampleAnswer out{.unixUs = unixUs, .lasted = profile.lasted, .cores = {}};
+        // what one answer lists at most, shared by its cores
+        std::size_t const room
+          = profile.cores.empty() ? 0 : control::maxSampleCounts / profile.cores.size();
+        for(auto const& core : profile.cores) {
+            control::SampleCore c{.core      = core.core,
+                                  .samples   = core.samples,
+                                  .none      = core.none,
+                                  .uncounted = core.uncounted,
+                                  .counted   = core.counted(),
+                                  .failed    = core.failed,
+                                  .addresses = static_cast<std::uint32_t>(core.counts.size()),
+                                  .counts    = {}};
+            c.counts.reserve(core.counts.size());
+            for(auto const& [pc, n] : core.counts) {
+                c.counts.push_back(control::SampleCount{.pc = pc, .count = n});
+            }
+            // the most sampled first, equal ones by address
+            std::ranges::stable_sort(c.counts,
+                                     std::ranges::greater{},
+                                     &control::SampleCount::count);
+            std::size_t const keep = top ? std::min<std::size_t>(*top, room) : room;
+            if(c.counts.size() > keep) { c.counts.resize(keep); }
+            out.cores.push_back(std::move(c));
+        }
+        return out;
+    }
+
+    inline control::Answer answer(control::Sample const&       s,
+                                  ControlTarget const&         t,
+                                  std::function<bool()> const& cancelled = {}) {
+        if(s.duration <= std::chrono::milliseconds{0} || s.duration > control::maxSampleDuration) {
+            return error("sample: duration_ms is 1 to 600000");
+        }
+        std::uint8_t cores{};
+        for(auto const core : s.cores) {
+            if(core > control::maxSampleCore) { return error("sample: a core is 0 to 7"); }
+            cores = static_cast<std::uint8_t>(cores | (1U << core));
+        }
+        if(t.target == nullptr) { return error("no target here"); }
+        if(auto const started
+           = run(t,
+                 {
+                   target_op::ProfileStart{.cores = cores, .duration = s.duration}
+        });
+           !started)
+        {
+            return error(started.error());
+        }
+        auto const    start = steadyMicros(t);
+        ProfileFollow follow{s.duration};
+        while(true) {
+            auto const polled = run(t, {target_op::ProfilePoll{}});
+            if(!polled) {
+                // whatever keeps the target from answering: the profile is not left running for nobody
+                static_cast<void>(run(t, {target_op::ProfileStop{}}));
+                return error(polled.error());
+            }
+            auto const profile = polledProfile(*polled);
+            if(!profile) { return error("sample: " + profile.error()); }
+            if(profile->state == Profile::State::ended) {
+                return sampleAnswer(*profile, s.top, unixMicros(t));
+            }
+            // it ends by itself when its time is over; a client that is gone, a printer that stops and a profile
+            // that outlives its time end it
+            auto const step
+              = follow.running(std::chrono::microseconds{steadyMicros(t) - start},
+                               (t.stop != nullptr && *t.stop) || (cancelled && cancelled()));
+            if(step == ProfileFollow::Step::givenUp) {
+                return error(fmt::format("sample: {}", profileNotEnded));
+            }
+            if(step == ProfileFollow::Step::stop) {
+                if(auto const stopped = run(t, {target_op::ProfileStop{}}); !stopped) {
+                    return error(stopped.error());
+                }
+            }
+            // (a target with a clock of its own has its own time, as for a wait)
+            if(profile->byItself && !t.steadyMicros) { Clock::sleep_for(profilePollEvery); }
+        }
     }
 
     inline control::Answer answer(control::Unit const& u,

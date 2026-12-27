@@ -12,8 +12,14 @@ every_keyword_string_constants.json
 192.0.2.7
 --probe
 probe a
+--backend
+probe
+--usb_probe
+00C0FFEE
 --jlink_script_file
 /keys/target.JLinkScript
+--debug_key_file
+/keys/target.debugkey
 --pre_reset_command
 w4 0x4001A004 0x01000000
 --pre_reset_command
@@ -36,5 +42,7 @@ w4 0x400d8020 0x00000001
 --log_filter
 /src/uc_log_filter.txt
 --rtt_via_dll
+--rtt_via_printer
+--leave_stuck
 --stall_first_step
 2

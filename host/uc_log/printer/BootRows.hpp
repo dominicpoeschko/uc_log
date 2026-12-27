@@ -31,11 +31,11 @@ inline printer::LogEntry printerRow(std::string text) {
     return entry;
 }
 
-// The count of boots that logged starts again (the printer's own download wrote over the target's RAM): the next
-// boot's number is no continuation of the last one's.
-inline printer::LogEntry bootCountRestartRow() {
-    return printerRow(
-      "⚠ the boot count starts again: the printer's download wrote over the target's RAM");
+// The count of boots that logged starts again, and why (reader/BootCount.hpp: the printer's own download wrote over
+// the target's RAM, or a boot found it lost - by a probe's freeing of a stuck bus, a watchdog reboot, ...): the next
+// boot's number is no continuation of the last one's. A reader of the log knows the row by its start.
+inline printer::LogEntry bootCountRestartRow(std::string_view why) {
+    return printerRow(fmt::format("⚠ the boot count starts again: {}", why));
 }
 
 // Boots that logged and were replaced unread (printer/BootLedger.hpp).

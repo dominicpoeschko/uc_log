@@ -2,16 +2,23 @@
 
 // What other threads ask of the target (printer/TargetOp.hpp: the control socket, the TUI, the inspector), queued for
 // the reader thread - the J-Link is only ever driven from there - and the core's halt state those ops and the read
-// passes share. Included only by JLinkRttReaderImpl.hpp.
+// passes share. Included only by RttReaderImpl.hpp.
+//
+// A wait and a profile are the transport's where it has them (a debug probe that looks at a value, or samples the
+// program counter, by itself). A transport without a profile gets the reader's own: a burst of DWT_PCSR reads with
+// every poll.
 
 #include "uc_log/detail/Lifetimebound.hpp"
 #include "uc_log/printer/Clock.hpp"
 #include "uc_log/printer/CortexM.hpp"
 #include "uc_log/printer/Le32.hpp"
+#include "uc_log/printer/Profile.hpp"
 #include "uc_log/printer/TargetOp.hpp"
 #include "uc_log/printer/TargetPort.hpp"
 #include "uc_log/printer/reader/FlashGate.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -160,9 +167,11 @@ private:
         }
         if(auto const* w = std::get_if<to::WriteWord>(&op)) {
             if(w->address == uc_log::printer::cortex_m::dhcsr) {
+                // a halt written behind a J-Link DLL's back hung it for good (TargetOp.hpp); whatever the
+                // transport, the halt state is its own
                 throw std::runtime_error{
-                  "DHCSR is the probe's: halt and resume through the halt / go requests "
-                  "(a halt written behind the J-Link DLL's back hangs it)"};
+                  fmt::format("DHCSR is the {}'s: halt and resume through the halt / go requests",
+                              TransportT::toolName)};
             }
             jlink.writeWord(w->address, w->value);
             std::vector<std::byte> out(4);
@@ -204,15 +213,122 @@ private:
             jlink.setResetType(r->type);
             return {};
         }
+        if(auto const* w = std::get_if<to::Wait>(&op)) {
+            if constexpr(requires { jlink.wait(*w); }) {
+                return to::waitedBytes(jlink.wait(*w));
+            } else {
+                throw std::runtime_error{"this probe does not wait by itself"};
+            }
+        }
+        if(auto const* p = std::get_if<to::ProfileStart>(&op)) {
+            if constexpr(requires { jlink.profileStart(p->cores, p->duration); }) {
+                jlink.profileStart(p->cores, p->duration);
+            } else {
+                startOwnProfile(jlink, *p);
+            }
+            return {};
+        }
+        if(std::holds_alternative<to::ProfilePoll>(op)) {
+            if constexpr(requires { jlink.profilePoll(); }) {
+                return uc_log::printer::profileBytes(jlink.profilePoll());
+            } else {
+                return uc_log::printer::profileBytes(pollOwnProfile(jlink));
+            }
+        }
+        if(std::holds_alternative<to::ProfileStop>(op)) {
+            if constexpr(requires { jlink.profileStop(); }) {
+                jlink.profileStop();
+            } else if(ownProfile_) {
+                ownProfile_->stopped = true;
+            }
+            return {};
+        }
         auto const& w = std::get<to::WriteRegister>(op);
         haltedOnly();
         jlink.writeRegister(static_cast<Reg>(w.index), w.value);
         return {};
     }
 
+    // The reader's own sampling of the program counter: `ownProfileBurst` reads of DWT_PCSR with every poll, each
+    // its own access (the register is one address; a longer read would go on into the registers behind it).
+    struct OwnProfile {
+        Clock::time_point            began;
+        Clock::time_point            until;
+        Clock::time_point            polled;   // the last poll
+        bool                         stopped{};
+        uc_log::printer::ProfileCore sum{};
+    };
+
+    static constexpr unsigned ownProfileBurst{64};
+    /// A profile nobody has polled for this long is nobody's any more: the next start takes its place.
+    static constexpr std::chrono::milliseconds ownProfileAbandoned{2000};
+
+    void startOwnProfile(TransportT&                                     jlink,
+                         uc_log::printer::target_op::ProfileStart const& start) {
+        namespace cm   = uc_log::printer::cortex_m;
+        auto const now = Clock::now();
+        if(ownProfile_ && now - ownProfile_->polled < ownProfileAbandoned) {
+            throw std::runtime_error{"a profile runs already"};
+        }
+        // (which of the chip's cores the connection reaches, the reader does not know: a core named could be told
+        // as another one's)
+        if(start.cores != 0) {
+            throw std::runtime_error{
+              "this probe reaches one core, the one the printer is attached to: name no core for "
+              "its profile"};
+        }
+        std::array<std::byte, 4> raw{};
+        jlink.readMemory(cm::demcr, raw);
+        if((uc_log::printer::le32(raw) & cm::demcrTrcena) == 0) {
+            throw std::runtime_error{
+              "DEMCR.TRCENA is clear: the DWT is off, DWT_PCSR reads nothing"};
+        }
+        ownProfile_ = OwnProfile{.began   = now,
+                                 .until   = now + start.duration,
+                                 .polled  = now,
+                                 .stopped = false,
+                                 .sum     = {}};
+    }
+
+    uc_log::printer::Profile pollOwnProfile(TransportT& jlink) {
+        using uc_log::printer::Profile;
+        if(!ownProfile_) { return Profile{}; }
+        auto& p         = *ownProfile_;
+        p.polled        = Clock::now();
+        auto const over = [&p] { return p.stopped || Clock::now() >= p.until; };
+        try {
+            std::array<std::byte, 4> raw{};
+            for(unsigned i = 0; i != ownProfileBurst && !over(); ++i) {
+                jlink.readMemory(uc_log::printer::cortex_m::dwtPcsr, raw);
+                ++p.sum.samples;
+                if(auto const pc = uc_log::printer::le32(raw);
+                   pc == uc_log::printer::profileNoAddress)
+                {
+                    ++p.sum.none;
+                } else {
+                    p.sum.count(pc);
+                }
+            }
+        } catch(...) {
+            // the connection is gone under it, and the profile with it
+            ownProfile_.reset();
+            throw;
+        }
+        if(!over()) { return Profile{.state = Profile::State::running, .byItself = false}; }
+        Profile done{.state    = Profile::State::ended,
+                     .byItself = false,
+                     .lasted   = std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::min(Clock::now(), p.until) - p.began),
+                     .cores = {}};
+        done.cores.push_back(std::move(p.sum));
+        ownProfile_.reset();
+        return done;
+    }
+
     FlashGate<TransportT>&               gate_;
     std::mutex                           mutex_;
-    std::deque<std::shared_ptr<Pending>> queue_;   // mutex_
+    std::deque<std::shared_ptr<Pending>> queue_;        // mutex_
+    std::optional<OwnProfile>            ownProfile_;   // the reader thread's
 };
 
 }   // namespace uc_log::printer::reader

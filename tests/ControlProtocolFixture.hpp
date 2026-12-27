@@ -9,6 +9,7 @@
 #include "uc_log/printer/ControlHistory.hpp"
 #include "uc_log/printer/ControlProtocol.hpp"
 #include "uc_log/printer/LogEntry.hpp"
+#include "uc_log/printer/Profile.hpp"
 #include "uc_log/printer/SocketPath.hpp"
 
 #include <atomic>
@@ -23,6 +24,19 @@
 #include <string_view>
 #include <unistd.h>
 #include <vector>
+
+// glaze writes a duration as its count (core/chrono.hpp) and has no schema for one: its count's. (A glaze that brings
+// its own makes this one a redefinition: take it out then.)
+namespace glz::detail {
+template<typename Rep, typename Period>
+struct to_json_schema<std::chrono::duration<Rep, Period>> {
+    template<auto Opts>
+    static void op(auto& s,
+                   auto& defs) {
+        to_json_schema<Rep>::template op<Opts>(s, defs);
+    }
+};
+}   // namespace glz::detail
 
 namespace uc_log::control_fixture {
 
@@ -41,6 +55,67 @@ struct FakeTarget {
     std::function<void()>      onReset{};
     int                        lineResets{};   // resets through the reset pin ("line": true)
     bool                       coreHalted{};
+
+    // A profile, as a transport gives one that samples read by read: begun by a ProfileStart, running for
+    // profilePollsRunning polls, then ended - always with the same counts for each core asked (none named: core 0).
+    enum class ProfileEnds : std::uint8_t {
+        byItself,      // after profilePollsRunning polls
+        whenStopped,   // with the first poll behind a ProfileStop
+        never,
+        withItsSession   // gone with the second poll: no profile there any more
+    };
+    static constexpr int profilePollsRunning = 2;
+    ProfileEnds          profileEnds{ProfileEnds::byItself};
+    /// Addresses each core's profile has beside its four, sampled once each.
+    std::uint32_t                                   profileMoreAddresses{};
+    std::optional<printer::target_op::ProfileStart> profile{};
+    int                                             profileStarts{};
+    int                                             profilePolls{};   // of the profile begun last
+    int                                             profileStops{};
+
+    printer::Profile polled() {
+        using printer::Profile;
+        if(!profile) { return Profile{}; }
+        ++profilePolls;
+        if(profileEnds == ProfileEnds::withItsSession && profilePolls > 1) {
+            profile.reset();
+            return Profile{};
+        }
+        bool const over = profileEnds == ProfileEnds::byItself
+                          ? profilePolls > profilePollsRunning
+                          : profileEnds == ProfileEnds::whenStopped && profileStops != 0;
+        if(!over) {
+            return Profile{.state    = Profile::State::running,
+                           .byItself = false,
+                           .lasted   = {},
+                           .cores    = {}};
+        }
+        Profile done{.state    = Profile::State::ended,
+                     .byItself = false,
+                     .lasted   = profile->duration,
+                     .cores    = {}};
+        for(std::uint8_t core = 0; core != 8; ++core) {
+            if(profile->cores == 0 ? core != 0 : (profile->cores & (1U << core)) == 0) { continue; }
+            printer::ProfileCore sum{.core      = core,
+                                     .samples   = 1100,
+                                     .none      = 100,
+                                     .uncounted = 0,
+                                     .failed    = 0,
+                                     .counts    = {}};
+            std::uint32_t const  base = 0x1000'0000U + (0x1000U * core);
+            sum.count(base + 0x100U, 300);
+            sum.count(base + 0x200U, 500);
+            sum.count(base + 0x300U, 100);
+            sum.count(base + 0x400U, 100);
+            for(std::uint32_t i = 0; i != profileMoreAddresses; ++i) {
+                sum.count(0x2000'0000U + (2U * i));
+            }
+            sum.samples += profileMoreAddresses;
+            done.cores.push_back(std::move(sum));
+        }
+        profile.reset();
+        return done;
+    }
 
     printer::TargetPort::Result read(std::span<ctl::Piece const> pieces) {
         std::vector<std::vector<std::byte>> out;
@@ -107,6 +182,16 @@ struct FakeTarget {
                     uc_log::printer::appendLe32(regs, 0x1000U + r);
                 }
                 out.push_back(std::move(regs));
+            } else if(auto const* start = std::get_if<to::ProfileStart>(&op)) {
+                profile      = *start;
+                profilePolls = 0;
+                ++profileStarts;
+                out.emplace_back();
+            } else if(std::holds_alternative<to::ProfilePoll>(op)) {
+                out.push_back(printer::profileBytes(polled()));
+            } else if(std::holds_alternative<to::ProfileStop>(op)) {
+                ++profileStops;
+                out.emplace_back();
             } else {
                 out.emplace_back();
             }
@@ -128,7 +213,13 @@ struct FakeTarget {
                   .flashing = false,
                   .sessions = 1,
                   .firmware = {.state = ctl::FirmwareState::match, .build = 0x1234abcd},
-                  .errors   = 1
+                  .errors   = 1,
+                  // on a Kvasir debug probe on USB: everything a printer can know of its probe
+                  .backend     = printer::Backend::probe,
+                  .probeSerial = 0x0BAD'F00D,
+                  .probeWay    = printer::ProbeWay::usb,
+                  .probeBuild  = "2.1.0-0a1b2c3d",
+                  .swclk       = printer::Kilohertz{50'000}
                 };
             },
           .reset = [this](std::function<bool()> const&) -> std::expected<void, std::string> {
@@ -218,6 +309,12 @@ inline std::vector<Exchange> exchanges() {
       {"unit_degrees", R"({"cmd":"unit","unit":"°C"})"},
       {"unit_volt", R"({"cmd":"unit","unit":"mV"})"},
       {"unit_not_read", R"({"cmd":"unit","unit":"half-cycles"})"},
+      {"sample", R"({"cmd":"sample","cores":[],"duration_ms":20})"},
+      {"sample_top", R"({"cmd":"sample","cores":[0],"duration_ms":20,"top":2})"},
+      {"sample_two_cores", R"({"cmd":"sample","cores":[1,0],"duration_ms":50})"},
+      {"sample_no_time", R"({"cmd":"sample","cores":[],"duration_ms":0})"},
+      {"sample_too_long", R"({"cmd":"sample","cores":[],"duration_ms":600001})"},
+      {"sample_no_such_core", R"({"cmd":"sample","cores":[8],"duration_ms":20})"},
       {"not_json", R"(read 20000010:4)"},
       {"unknown_cmd", R"({"cmd":"poke","pieces":[]})"},
       {"unknown_key", R"({"cmd":"ping","verbose":true})"},

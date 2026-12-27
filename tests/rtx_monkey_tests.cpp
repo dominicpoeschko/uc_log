@@ -30,11 +30,11 @@ constexpr std::array<std::pair<int, int>, 6> sizes{
 };
 
 // what the monkey presses: the tabs, moving, Enter, Escape, Tab, the commands, a few letters - never q
-constexpr std::array<std::string_view, 37> keys{
+constexpr std::array<std::string_view, 38> keys{
   "1",      "2",      "3",      "4",      "5",       "6",       "7",      "8",      "9",  "0",
   "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D", "\x1b[5~", "\x1b[6~", "\x1b[H", "\x1b[F", "\r", "\x1b",
   "\t",     " ",      ":",      "/",      "|",       "z",       "d",      "y",      "s",  "o",
-  "?",      "-",      "+",      "M",      "G",       "m5",      "a"};
+  "?",      "-",      "+",      "M",      "G",       "m5",      "a",      "P"};
 
 // a directory of its own for the run, gone after it
 struct OwnDirectory {

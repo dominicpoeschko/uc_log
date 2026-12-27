@@ -192,10 +192,16 @@ public:
     }
 
     /// A boot's re-init (detail/RttEpoch.hpp): the epoch odd (preMemoryInit), every offset 0 (.data), the epoch even.
-    void reinit(std::uint32_t epochAddress) {
+    /// `build`: the image's build id, left in the boot words in front of that (detail/BuildId.hpp); nullopt: it has none.
+    void reinit(std::uint32_t                epochAddress,
+                std::optional<std::uint64_t> build = std::nullopt) {
         auto const odd = memory_.get32(epochAddress) | 1U;
         memory_.put32(epochAddress, odd);
         resetOffsets();
+        if(build) {
+            memory_.put32(epochAddress + 12, static_cast<std::uint32_t>(*build) ^ (odd + 1));
+            memory_.put32(epochAddress + 16, static_cast<std::uint32_t>(*build >> 32U) ^ (odd + 1));
+        }
         memory_.put32(epochAddress, odd + 1);
     }
 

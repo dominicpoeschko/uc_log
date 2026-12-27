@@ -81,6 +81,7 @@ void App::run(Command command) {
     case Command::debugger:     togglePanel(Tab::debugger); break;
     case Command::health:       togglePanel(Tab::health); break;
     case Command::inspect:      togglePanel(Tab::inspect); break;
+    case Command::profile:      togglePanel(Tab::profile); break;
     case Command::hideLocation:
     case Command::onlyLocation:
     case Command::hideModule:   filterByLine(command); break;

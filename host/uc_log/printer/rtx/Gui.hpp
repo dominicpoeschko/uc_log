@@ -26,6 +26,7 @@ class Window;
 struct WindowOptions {
     std::chrono::microseconds frameInterval{};   // between frames; zero: the window's own pace
     bool                      stats{};   // at quit: UI-thread CPU, frames, digests on stderr
+    bool probeBackend{};   // the target is reached through a Kvasir debug probe (--backend probe)
 };
 
 class Gui {
@@ -52,11 +53,10 @@ public:
     /// Something the window shows changed outside the store and the model's messages. From any thread.
     void triggerRedraw();
 
-    /// Until the window is quit; the exit code.
-    int run(TargetPort&        target,
-            std::string const& buildCommand,
-            std::string const& initialHost,
-            std::string const& initialProbe);
+    /// Until the window is quit; the exit code. `initial`: the connection the printer was started with.
+    int run(TargetPort&                           target,
+            std::string const&                    buildCommand,
+            TargetPort::ConnectionSettings const& initial);
 
 private:
     std::unique_ptr<Window> window_;

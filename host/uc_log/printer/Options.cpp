@@ -1,11 +1,17 @@
 #include "uc_log/printer/Options.hpp"
 
+#include "uc_log/probe/DebugKeyText.hpp"
+#include "uc_log/probe/Usb.hpp"
+#include "uc_log/probe/UsbPort.hpp"
+
 #include <array>
 #include <boost/asio/ip/address.hpp>
 #include <chrono>
 #include <exception>
 #include <filesystem>
 #include <fmt/format.h>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -190,7 +196,10 @@ namespace {
                 return {};
             });
         add("host",
-            "jlink host",
+            "the network J-Link's address; with --backend probe the Kvasir debug probe's, or "
+            "address:port for one that is not on the probe's own ports (its control port; the "
+            "stream port is the one above it) - without it the probe a search on the network "
+            "finds (--probe)",
             Type::text,
             "",
             [](Value own, Result, PrinterOptions& o) -> std::string {
@@ -199,11 +208,74 @@ namespace {
             });
         add("probe",
             "jlink by serial number or nickname, on usb or on the network; required when more "
-            "than one is on usb",
+            "than one is on usb. With --backend probe and no --host: the Kvasir debug probe a "
+            "search on the network finds, by its name or serial number (decimal, or 8 hex "
+            "digits); required when more than one answers (with --usb_probe: the J-Link's)",
             Type::text,
             "",
             [](Value own, Result, PrinterOptions& o) -> std::string {
                 o.probe = own.as<std::string>();
+                return {};
+            });
+        add("usb_probe",
+            "with --backend probe: the Kvasir debug probe on USB instead of one at --host or found "
+            "by a search - 'any' for the one there is, or its serial number, eight hexadecimal "
+            "digits; a --host and a --probe beside it are the J-Link's a tree flashes with, and "
+            "the printer leaves them. From the firmware tree (target_add_uc_log_rtt_jlink "
+            "USB_PROBE) or by hand",
+            Type::text,
+            "",
+            [](Value own, Result, PrinterOptions&) -> std::string {
+                auto const& probe = own.as<std::string>();
+                if(probe.empty() || probe == "any" || uc_log::probe::usb::serialOf(probe)) {
+                    return {};
+                }
+                return fmt::format(
+                  "--usb_probe is 'any' or a probe's serial number, eight "
+                  "hexadecimal digits, not {:?}",
+                  probe);
+            });
+        add("backend",
+            "how the target is reached: 'jlink' (a SEGGER J-Link through its DLL) or 'probe' (a "
+            "Kvasir debug probe: at --host over the network, on USB with --usb_probe, or with "
+            "neither the one a search on the network finds; --jlink_script_file and "
+            "--rtt_via_dll mean nothing to it). From the firmware tree "
+            "(target_add_uc_log_rtt_jlink BACKEND) or by hand",
+            Type::text,
+            "jlink",
+            [](Value own, Result all, PrinterOptions& o) -> std::string {
+                auto const& backend  = own.as<std::string>();
+                auto const& usbProbe = all["usb_probe"].as<std::string>();
+                if(backend == "jlink") {
+                    if(!usbProbe.empty()) {
+                        return "--usb_probe is a Kvasir probe's: --backend probe";
+                    }
+                    o.backend = Backend::jlink;
+                } else if(backend == "probe") {
+                    // a probe is at --host, on USB (--usb_probe), or - with neither - the one a search on the network
+                    // finds that --probe names
+                    if(!usbProbe.empty()) {
+                        if(!uc_log::probe::usbBuiltIn()) {
+                            return "--usb_probe: this printer is built without USB (libusb-1.0 "
+                                   "was not found when it was configured); reach the probe with "
+                                   "--host or a search";
+                        }
+                        // --usb_probe says where the probe is; a --host beside it is the J-Link's (a tree's JLINK_IP
+                        // is both --host and the address the tree flashes through), as is --probe (JLINK_PROBE, the
+                        // J-Link the tree flashes with); --host and --probe stand in front of --backend in this table:
+                        // they were taken
+                        o.host.clear();
+                        o.probe       = usbProbe == "any" ? std::string{} : usbProbe;
+                        o.kvasirOnUsb = true;
+                    } else if(!o.host.empty()) {
+                        // at an address --probe names nothing of the probe: it is a tree's JLINK_PROBE, the J-Link
+                        // the tree flashes with
+                        o.probe.clear();
+                    }
+                    o.backend = Backend::probe;
+                } else {
+                    return fmt::format("--backend is 'jlink' or 'probe', not {:?}", backend);
+                }
                 return {};
             });
         add("jlink_script_file",
@@ -224,6 +296,31 @@ namespace {
                 o.jlinkScriptFile = path;
                 return {};
             });
+        add("debug_key_file",
+            "a file with the debug key of an RP2350 whose debug is locked by one: the key's 128 "
+            "bits as one hexadecimal number, 32 digits, KEYn_0 the lowest 16 bits. A Kvasir debug "
+            "probe (--backend probe) enters it at every attach; the file is read at every "
+            "connection, its contents never shown. From the firmware tree "
+            "(target_add_uc_log_rtt_jlink DEBUG_KEY_FILE) or by hand",
+            Type::text,
+            "",
+            [](Value own, Result, PrinterOptions& o) -> std::string {
+                auto const& path = own.as<std::string>();
+                if(path.empty()) { return {}; }
+                // a key the probe cannot take would fail every connection: refused at the start (by why, never by
+                // what the file holds)
+                std::ifstream in{path};
+                if(!in) { return fmt::format("--debug_key_file {:?} cannot be read", path); }
+                std::string const text{std::istreambuf_iterator<char>{in},
+                                       std::istreambuf_iterator<char>{}};
+                if(!uc_log::probe::parseDebugKey(text)) {
+                    return fmt::format(
+                      "--debug_key_file {:?} holds no debug key (32 hexadecimal digits)",
+                      path);
+                }
+                o.debugKeyFile = path;
+                return {};
+            });
         add(
           "rtt_via_dll",
           "read RTT through the J-Link DLL's own RTT instead of the printer's reader: the probe's "
@@ -239,6 +336,31 @@ namespace {
               o.rttViaDll = own.count() > 0;
               return {};
           });
+        add("rtt_via_printer",
+            "with --backend probe: the printer reads the RTT rings itself through the probe, one "
+            "round trip an access, instead of taking what the probe's own reader tells on the "
+            "connection's stream - the slower way, for comparing the two. Default: the probe "
+            "reads. From the firmware tree (target_add_uc_log_rtt_jlink RTT_VIA_PRINTER)",
+            Type::flag,
+            nullptr,
+            [](Value own, Result, PrinterOptions& o) -> std::string {
+                o.rttViaPrinter = own.count() > 0;
+                return {};
+            });
+        add("leave_stuck",
+            "the target is not reset because it is stuck, silent or locked up: not by this "
+            "printer, which says what it finds and leaves it, and with --backend probe not by the "
+            "probe either (a bus that stays stuck for a second it frees by a reset otherwise) - "
+            "for a target "
+            "whose clocks stop on purpose, or whose stuck state is to be looked at. A reset or a "
+            "flash asked for is made. From the firmware tree (target_add_uc_log_rtt_jlink "
+            "LEAVE_STUCK)",
+            Type::flag,
+            nullptr,
+            [](Value own, Result, PrinterOptions& o) -> std::string {
+                o.leaveStuck = own.count() > 0;
+                return {};
+            });
         add("bind_address",
             "address the tcp servers (control + duplex) bind to; the duplex ports give raw "
             "unauthenticated access to the target, so anything but loopback exposes that to "
@@ -266,9 +388,9 @@ namespace {
                 return {};
             });
         add("park_signature",
-            "<address>,<mask>,<value>[,<pc>]: the chip's sign that the J-Link parked it in its "
-            "boot ROM during its own reboot (the RP2040: CHIP_RESET.HAD_PSM_RESTART, and the "
-            "PC of the boot ROM's safe loop, a wfi: the core asleep); with nothing to read, "
+            "<address>,<mask>,<value>[,<pc>]: the chip's sign that a debugger's recovery parked "
+            "it in its boot ROM during its own reboot (the RP2040: CHIP_RESET.HAD_PSM_RESTART, and "
+            "the PC of the boot ROM's safe loop, a wfi: the core asleep); with nothing to read, "
             "the printer resets such a chip itself and says so. From the chip package "
             "(kvasir_chip JLINK_PARK_SIGNATURE)",
             Type::text,
@@ -433,11 +555,11 @@ namespace {
 
 std::optional<PrinterOptions> parseOptions(int    argc,
                                            char** argv) {
-    cxxopts::Options options(
-      "uc_log_printer",
-      "Reads a target's uc_log RTT rings through a J-Link and shows the log.");
-    auto const table = optionTable();
-    auto       adder = options.add_options();
+    cxxopts::Options options("uc_log_printer",
+                             "Reads a target's uc_log RTT rings through a J-Link or a Kvasir debug "
+                             "probe and shows the log.");
+    auto const       table = optionTable();
+    auto             adder = options.add_options();
     for(auto const& option : table) { adder(option.name, option.help, valueOf(option)); }
     PrinterOptions o;
     try {

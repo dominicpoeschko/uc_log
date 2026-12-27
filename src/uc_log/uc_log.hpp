@@ -33,13 +33,14 @@
     // A variant without USE_UC_LOG parses only the macro front end above: levels, environments, the filter, metric() and
     // string_constant. No remote_fmt, fmt, glaze, enchantum or mp-units reaches it from here.
     #ifdef USE_UC_LOG
+        #include "detail/NoFormatter.hpp"
         #include "remote_fmt/descriptor.hpp"
         #include "remote_fmt/remote_fmt.hpp"
 
         // UC_LOG_USE_AGLIO (0/1): whether reflectable structs (aglio/glaze) are formattable. One value per image, set by the
         // build (kvasir_executable_variants(... LOG_REFLECTED_STRUCTS ON|OFF)), never per TU: the aglio formatter is a
-        // specialization, so TUs that disagree are an ODR violation. Off, logging such a struct is "implicit
-        // instantiation of undefined template remote_fmt::formatter<S>".
+        // specialization, so TUs that disagree are an ODR violation. Off, logging such a struct is an error that names
+        // the switch (detail/NoFormatter.hpp).
         #ifndef UC_LOG_USE_AGLIO
             #define UC_LOG_USE_AGLIO 1
         #endif
@@ -79,21 +80,25 @@ namespace uc_log { namespace Detail {
         constexpr operator std::string_view() const { return sv; }
     };
 
+    // Whether a formatter takes T and everything T hands on to one.
+    template<typename T>
+    constexpr bool formattable = std::is_void_v<remote_fmt::MissingFormatter_t<T>>;
+
     // Validates every log argument. Arrays pass (char[N] keeps formatter<char[N]>'s N-1
     // semantics, other arrays log as ranges). Of pointers only void* passes, logged as an
     // address; char pointers are rejected because their length would need strlen, which a
     // missing nul makes undefined - std::string_view is the caller stating that contract.
+    // Anything else needs a formatter; the error names the type that has none, the argument's or
+    // one inside it, and what gives it one in this build.
     template<typename T>
     constexpr T const& normalizeLogArgument(T const& value UC_LOG_LIFETIMEBOUND) {
-        static_assert(!std::is_same_v<T, char*> && !std::is_same_v<T, char const*>,
-                      "char pointers cannot be logged: the length is not safely knowable from "
-                      "a pointer - log the literal or array itself, or state the contract by "
-                      "wrapping it in std::string_view");
-        static_assert(!std::is_pointer_v<T> || std::is_same_v<T, char*>
-                        || std::is_same_v<T, char const*> || std::is_same_v<T, void*>
-                        || std::is_same_v<T, void const*>,
-                      "typed pointers cannot be logged: log the pointee, cast to void* to "
-                      "log the address, or wrap a buffer in std::span or std::string_view");
+        if constexpr(refusedPointer<T>) {
+            static_assert(false, refusedPointerText<T>());
+        } else if constexpr(!formattable<T>) {
+            static_assert(
+              false,
+              noFormatterText<remote_fmt::MissingFormatter_t<T>, UC_LOG_USE_AGLIO != 0>());
+        }
         return value;
     }
 
@@ -235,7 +240,11 @@ namespace uc_log { namespace Detail {
         [[gnu::noinline]] static void record(remote_fmt::catalog_id site,
                                              LogArgument_t<Args>... args) {
             RecordFrame<ComBackend, ClockTag> frame{site};
-            frame.printer.formatArguments(normalizeLogArgument(args)...);
+            if constexpr((formattable<Args> && ...)) {
+                frame.printer.formatArguments(normalizeLogArgument(args)...);
+            } else {
+                (static_cast<void>(normalizeLogArgument(args)), ...);   // the one error there is
+            }
         }
 
         // `site` is a value, not the site's lambda type: that would copy this function per
@@ -255,7 +264,12 @@ namespace uc_log { namespace Detail {
                 RecordFrame<ComBackend, ClockTag> frame{
                   remote_fmt::described<Ticks const&, decltype(normalizeLogArgument(args))...>(
                     fmt)};
-                frame.printer.formatArguments(normalizeLogArgument(args)...);
+                if constexpr((formattable<Args> && ...)) {
+                    frame.printer.formatArguments(normalizeLogArgument(args)...);
+                } else {
+                    (static_cast<void>(normalizeLogArgument(args)),
+                     ...);   // the one error there is
+                }
             }
         }
     };

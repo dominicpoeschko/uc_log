@@ -15,7 +15,10 @@ from pathlib import Path
 
 # ControlProtocol.hpp MaxReadBytes: what one read request may ask for, all pieces together
 READ_BYTES = 4096
-READ_PIECES = 64    # ControlProtocol.hpp MaxPieces: pieces in one read request
+# ControlProtocol.hpp maxSampleDuration: the longest one sample request runs, in ms
+SAMPLE_MAX_MS = 600_000
+# ControlProtocol.hpp maxSampleCounts: the addresses one sample answer lists at most, over all its cores
+SAMPLE_MAX_COUNTS = 80_000
 
 
 class ControlError(Exception):
@@ -203,6 +206,21 @@ def req_wait(address: int, size: int, condition: str, timeout_ms: int,
     return req | {"timeout_ms": timeout_ms}
 
 
+def req_sample(duration_ms: int, cores: list[int] | None = None, top: int | None = None) -> dict:
+    """the sampled program counter (DWT_PCSR) of `cores` (the chip's core numbers; none: the core the printer is
+    attached to) read for duration_ms (1 to SAMPLE_MAX_MS), the log going on; answered when it is over: `lasted_us`
+    and for each core `samples` (= `none` without an address + `uncounted` + `counted`), `failed` reads, `addresses`
+    and `counts` - {pc, count} with bit 0 clear, the most sampled first, at most `top` of them and never more than
+    SAMPLE_MAX_COUNTS over all cores (each an even share): what the list leaves out is `counted` minus its sum. A
+    Kvasir probe samples by itself, any core; through a J-Link the printer does, read by read, the core it is
+    attached to - no core is named then, and it is told as core 0. Give the connection a timeout that outlasts it."""
+    req = {"cmd": "sample", "cores": list(
+        cores or []), "duration_ms": duration_ms}
+    if top is not None:
+        req["top"] = top
+    return req
+
+
 def req_reset(line: bool = False) -> dict:
     """line: through the probe's reset pin (a chip-level reset) instead of the target's own reset strategy"""
     return {"cmd": "reset", "line": True} if line else {"cmd": "reset"}
@@ -277,10 +295,37 @@ def firmware_text(firmware: dict) -> str:
     return f"firmware {firmware['state']}" + (f" build {build:08x}" if build is not None else "")
 
 
+def probe_text(answer: dict) -> str:
+    """The probe of a status answer: its serial number as the probe itself shows it, and what else the printer knows
+    of it; "" before the printer's first connection."""
+    if not answer["probe_serial"]:
+        return ""
+    text = (f"Kvasir probe {answer['probe_serial']:08X}" if answer["backend"] == "probe" else
+            f"J-Link {answer['probe_serial']}")
+    if "probe_way" in answer:
+        text += {"usb": " on USB",
+                 "network": " on the network"}[answer["probe_way"]]
+    if "probe_build" in answer:
+        text += f", its firmware {answer['probe_build']}"
+    if "swclk_khz" in answer:
+        text += f", SWCLK {answer['swclk_khz']} kHz"
+    return text
+
+
 def status_text(answer: dict) -> str:
+    """A status answer in a line; ControlError for one that lacks a key the protocol has."""
+    try:
+        return _status_text(answer)
+    except KeyError as e:
+        raise ControlError(
+            f"a status without {e}: this printer's program is not of this tool's version") from e
+
+
+def _status_text(answer: dict) -> str:
+    probe = probe_text(answer)
     return (f"{'HALTED' if answer['halted'] else 'running' if answer['running'] else 'not connected'}"
             f"{', flashing' if answer['flashing'] else ''}, {firmware_text(answer['firmware'])}, "
-            f"{answer['sessions']} session(s), {answer['errors']} status error(s)")
+            f"{answer['sessions']} session(s), {answer['errors']} status error(s)" + (f"; {probe}" if probe else ""))
 
 
 def log_line_text(e: dict) -> str:

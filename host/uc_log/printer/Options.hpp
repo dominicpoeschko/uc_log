@@ -6,6 +6,7 @@
 
 #include "jlink/JLink.hpp"
 #include "uc_log/printer/HexToken.hpp"
+#include "uc_log/printer/ReaderPort.hpp"
 #include "uc_log/printer/TargetHealth.hpp"
 
 #include <boost/asio/ip/address.hpp>
@@ -32,7 +33,9 @@ struct PrinterOptions {
     std::string                            stringConstantsFile;
     std::string                            host;
     std::string                            probe;
+    Backend                                backend{Backend::jlink};
     std::string                            jlinkScriptFile;   // empty: none
+    std::string                            debugKeyFile;      // empty: none
     std::string                            logDir;
     std::string                            buildCommand;
     std::string                            bindAddressString;
@@ -44,6 +47,8 @@ struct PrinterOptions {
     bool                                   disableUi{false};
     bool                                   ramImage{false};
     bool                                   rttViaDll{false};
+    bool                                   rttViaPrinter{false};
+    bool                                   leaveStuck{false};
     int                                    stallFirstStep{1};
     std::chrono::microseconds              uiFrameInterval{};   // zero: the window's own pace
     bool                                   uiStats{false};
@@ -55,6 +60,8 @@ struct PrinterOptions {
     std::uint32_t                                          flashUncachedOffset{};
     std::string                                            logFilterFile;
     std::size_t                                            controlHistoryMb{};
+    // --usb_probe: the Kvasir probe on USB, `probe` its serial number (empty: the one there is)
+    bool kvasirOnUsb{false};
 };
 
 // <address>,<mask>,<value>[+<address>,<mask>,<value>...]: all must hold (not ';': CMake lists)
@@ -81,6 +88,15 @@ inline std::optional<printer::ParkSignature> parseParkSignature(std::string_view
                                   v[2],
                                   v.size() == 4 ? std::optional<std::uint32_t>{v[3]}
                                                 : std::nullopt};
+}
+
+// The connection the command line asks for, as the window shows it and as its Connect would ask for it again.
+inline TargetPort::ConnectionSettings firstConnection(PrinterOptions const& o) {
+    // only a Kvasir probe is searched for: a J-Link without an address is on USB
+    auto const by = !o.host.empty()                              ? ConnectBy::address
+                  : o.kvasirOnUsb || o.backend == Backend::jlink ? ConnectBy::usb
+                                                                 : ConnectBy::search;
+    return {.by = by, .host = o.host, .probe = o.probe};
 }
 
 // nullopt: the command line is wrong (said on stderr). Options.cpp: the one TU with cxxopts.

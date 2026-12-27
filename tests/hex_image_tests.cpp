@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <sstream>
+#include <vector>
 
 using namespace uc_log::printer;
 
@@ -53,6 +54,140 @@ int main() {
         });
         CHECK(other.result == ImageCheck::Result::different && other.firstDifference == 0x10000005,
               "another firmware: where it differs first");
+        // a flashing cut part way leaves its head written and the replaced image's end behind: compared from the
+        // end, the first read finds it - on a target whose flash reads slowly (an image that never set its clocks
+        // up) a compare from the front read most of the image first
+        {
+            // two segments (a gap between them): the later one is read first, its last chunk first
+            std::vector<HexSegment> big{
+              HexSegment{.address = 0x1000'0000, .data = {}},
+              HexSegment{.address = 0x1000'4000, .data = {}}
+            };
+            big[0].data.resize(2 * 4096);
+            big[1].data.resize(3 * 4096);
+            for(auto& segment : big) {
+                for(std::size_t i = 0; i != segment.data.size(); ++i) {
+                    segment.data[i] = static_cast<std::byte>(i * 3U);
+                }
+            }
+            unsigned   reads = 0;
+            auto const cut   = compareImage(big, [&](std::uint32_t a, std::span<std::byte> out) {
+                ++reads;
+                auto const& segment = a >= 0x1000'4000U ? big[1] : big[0];
+                for(std::size_t i = 0; i != out.size(); ++i) {
+                    auto const at = a - segment.address + i;
+                    out[i]        = &segment == &big[1] && at >= 2 * 4096 + 10 ? std::byte{0xFF}
+                                                                               : segment.data[at];
+                }
+                return true;
+            });
+            CHECKF(cut.result == ImageCheck::Result::different && reads == 1
+                     && cut.firstDifference == 0x1000'4000U + (2 * 4096) + 10,
+                   "a flash cut part way: found by the first read, from the end (%u reads)",
+                   reads);
+        }
+        // which reads a compare makes, in their order: the addresses, and how it ended
+        {
+            static constexpr std::uint32_t base = 0x1000'0000U;
+            static constexpr std::size_t   kb4  = 4096;
+            std::vector<HexSegment>        image8{
+              HexSegment{.address = base, .data = {}}
+            };
+            image8[0].data.resize((7 * kb4) + 100);   // the last chunk is a short one
+            for(std::size_t i = 0; i != image8[0].data.size(); ++i) {
+                image8[0].data[i] = static_cast<std::byte>(i * 7U);
+            }
+            std::vector<std::uint32_t> asked;
+            // the target: the image, but for [from, to) of it
+            auto const target = [&](std::size_t from, std::size_t to) {
+                asked.clear();
+                return [&, from, to](std::uint32_t a, std::span<std::byte> out) {
+                    asked.push_back(a - base);
+                    for(std::size_t i = 0; i != out.size(); ++i) {
+                        auto const at = a - base + i;
+                        out[i]        = image8[0].data[at]
+                                      ^ (at >= from && at < to ? std::byte{1} : std::byte{0});
+                    }
+                    return true;
+                };
+            };
+            using Reads = std::vector<std::uint32_t>;
+            // a small image flashed over this big one: its whole end is still there
+            auto const small = compareImage(image8, target(0, 2 * kb4));
+            CHECKF(
+              small.result == ImageCheck::Result::different && small.firstDifference == base
+                && asked == Reads({7 * kb4, 0}),
+              "a small image over the big one: the second read, the image's first chunk, finds "
+              "it (%zu reads)",
+              asked.size());
+            // another build of it, different only where it says so: the chunk named is read first
+            auto const otherBuild = compareImage(image8,
+                                                 target((3 * kb4) + 8, (3 * kb4) + 16),
+                                                 {.firstAt = base + (3 * kb4) + 10});
+            CHECKF(otherBuild.result == ImageCheck::Result::different
+                     && otherBuild.firstDifference == base + (3 * kb4) + 8
+                     && asked == Reads({3 * kb4}),
+                   "another build: known by the chunk of the build id (%zu reads)",
+                   asked.size());
+            // equal: every chunk once, whatever the order
+            auto const equal = compareImage(image8, target(0, 0), {.firstAt = base + (3 * kb4)});
+            CHECK(equal.result == ImageCheck::Result::match
+                    && equal.comparedBytes == image8[0].data.size()
+                    && asked
+                         == Reads({3 * kb4, 7 * kb4, 0, 6 * kb4, 5 * kb4, 4 * kb4, 2 * kb4, kb4}),
+                  "the same image: the named chunk, the last, the first, the rest from the end - "
+                  "each once");
+            static_cast<void>(compareImage(image8, target(0, 0), {.firstAt = base + kb4}));
+            CHECK(asked.size() == 8 && asked.front() == kb4,
+                  "an address right behind a chunk is the next one's");
+            auto const outside = compareImage(image8, target(0, 0), {.firstAt = base - 1});
+            CHECK(outside.result == ImageCheck::Result::match && asked.size() == 8
+                    && asked.front() == 7 * kb4,
+                  "a named address in front of the image: no chunk of it, the order as without");
+            static_cast<void>(
+              compareImage(image8,
+                           target(0, 0),
+                           {.firstAt = base + static_cast<std::uint32_t>(image8[0].data.size())}));
+            CHECK(asked.size() == 8 && asked.front() == 7 * kb4, "nor one behind its end");
+
+            // left: asked in front of every read, and once more where a read failed
+            unsigned   mayRead = 3;
+            auto const leave   = [&] { return mayRead-- == 0; };
+            auto const left    = compareImage(image8, target(0, 0), {.leave = leave});
+            CHECK(left.result == ImageCheck::Result::left && asked.size() == 3,
+                  "leave: no read behind it");
+            bool       waiting = false;
+            auto const gaveUp  = compareImage(image8,
+                                              [&](std::uint32_t, std::span<std::byte>) {
+                                                 waiting = true;
+                                                 return false;
+                                              },
+                                              {.leave = [&] { return waiting; }});
+            CHECK(gaveUp.result == ImageCheck::Result::left,
+                  "leave in a read that fails for it: left, not unreadable");
+            auto const failed
+              = compareImage(image8,
+                             [](std::uint32_t, std::span<std::byte>) { return false; },
+                             {.leave = [] { return false; }});
+            CHECK(failed.result == ImageCheck::Result::unreadable
+                    && failed.error == "cannot read target memory",
+                  "a failed read with nothing waiting: unreadable");
+            // the cached view is left as the flash is
+            unsigned   untilCached = 9;
+            auto const both
+              = checkFlash(image8,
+                           [&](std::uint32_t a, std::span<std::byte> out) {
+                               return target(0, 0)(a >= 0x1300'0000U ? a - 0x0300'0000U : a, out);
+                           },
+                           0x0300'0000U,
+                           {.leave = [&] { return untilCached-- == 0; }});
+            CHECK(both.flash.result == ImageCheck::Result::match && both.left(),
+                  "leave in the cached view's compare: left");
+            unsigned   none = 0;
+            auto const atOnce
+              = checkFlash(image8, target(0, 0), 0, {.leave = [&] { return none == 0; }});
+            CHECK(atOnce.left() && asked.empty(), "leave in the flash's: left, nothing read");
+        }
         auto const dead
           = compareImage(*image, [](std::uint32_t, std::span<std::byte>) { return false; });
         CHECK(dead.result == ImageCheck::Result::unreadable, "a target that cannot be read");

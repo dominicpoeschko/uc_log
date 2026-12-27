@@ -319,6 +319,7 @@ void debuggerPage() {
           "a reset type: chosen and set");
     CHECK(clickText(w, "○ USB J-Link 123") && clickText(w, "⏎ Connect")
             && lastAct<action::Connect>(w) != nullptr && lastAct<action::Connect>(w)->probe == "123"
+            && lastAct<action::Connect>(w)->by == ConnectBy::usb
             && lastAct<action::Connect>(w)->host.empty(),
           "a probe picked, then connect: that probe on USB");
     CHECK(clickText(w, "✎ Name …") && contains(w.text(), "🔌 The J-Link on USB")
@@ -330,8 +331,42 @@ void debuggerPage() {
     CHECK(clickText(w, "○ IP") && clickText(w, "✎ Address …"), "IP: its host asked for");
     w.screen->input("192.0.2.7\r");
     CHECK(clickText(w, "⏎ Connect") && lastAct<action::Connect>(w) != nullptr
+            && lastAct<action::Connect>(w)->by == ConnectBy::address
             && lastAct<action::Connect>(w)->host == "192.0.2.7",
           "connect over IP");
+}
+
+// --backend probe: the page starts on the way the printer was started with, and every way reaches the printer
+void debuggerPageOfAProbe() {
+    Window w{10};
+    w.resize(140, 40);
+    TargetPort::Probe probe;
+    probe.serialNumber = 0x0BAD'F00D;
+    probe.product      = "Kvasir probe";
+    probe.onUsb        = true;
+    probe.kvasir       = true;
+    w.app->printer.probes.push_back(probe);
+    w.app->setConnection({.by = ConnectBy::usb, .host = {}, .probe = "0BADF00D"}, true);
+    w.screen->input("5");
+    CHECK(contains(w.text(), "◉ USB") && contains(w.text(), "the Kvasir probe 0BADF00D on USB"),
+          "started with --usb_probe: USB is the way, and the probe is named");
+    CHECK(clickText(w, "⏎ Connect") && lastAct<action::Connect>(w) != nullptr
+            && lastAct<action::Connect>(w)->by == ConnectBy::usb
+            && lastAct<action::Connect>(w)->probe == "0BADF00D",
+          "connect: on USB again, no search");
+    CHECK(clickText(w, "✎ Name …") && contains(w.text(), "🔌 The Kvasir probe on USB"),
+          "name …: asks for one on USB");
+    CHECK(clickText(w, "Kvasir probe 0BADF00D  on USB") && !w.app->dialog->open
+            && contains(w.text(), "◉ USB Kvasir probe 0BADF00D"),
+          "an answer keeps the way");
+    CHECK(clickText(w, "○ search") && clickText(w, "⏎ Connect")
+            && lastAct<action::Connect>(w)->by == ConnectBy::search
+            && lastAct<action::Connect>(w)->probe == "0BADF00D",
+          "a search for the same probe: a way of its own");
+    CHECK(clickText(w, "○ USB") && clickText(w, "✎ Name …"), "back on USB, a name asked for");
+    w.screen->input("bench\r");
+    CHECK(w.app->dialog->open && contains(w.text(), "not a serial number"),
+          "on USB a name is no answer: the serial number is asked for");
 }
 
 void healthPage() {
@@ -383,9 +418,134 @@ void inspectPages() {
     CHECK(clickText(w, "counter  4 B") && lastAct<action::Watch>(w) != nullptr,
           "a click on a match watches it");
     w.screen->input("\x1b[C");
-    CHECK(clickText(w, "▶ Start") && lastAct<action::Profile>(w) != nullptr, "the profile: start");
+    CHECK(w.app->inspectorPage() == TargetInspector::Page::trace,
+          "→ from the last page: the first");
+    w.screen->input("\x1b[C");
     CHECK(clickText(w, "🧵 Trace") && w.app->inspectorPage() == TargetInspector::Page::trace,
           "the title's buttons pick the page");
+}
+
+// a ranked profile of two cores: `functions` functions in core 0 (the first the most sampled, its name long), one in
+// core 1
+std::shared_ptr<TargetInspector::Snapshot> profiled(std::size_t functions) {
+    auto        s = std::make_shared<TargetInspector::Snapshot>();
+    ProfileView all;
+    ProfileView c0;
+    ProfileView c1;
+    c0.core = 0;
+    c1.core = 1;
+    for(std::size_t i = 0; i != functions; ++i) {
+        auto name = i == 0 ? std::string{"Kvasir::Queued<Kvasir::Hw<Kvasir::Peripheral<0x40044000u, "
+                                         "std::integral_constant<unsigned, 400000u>>, Kvasir::Pin<0, "
+                                         "20>>>::onInterruptOfTheBus()"}
+                           : fmt::format("fn{}()", i);
+        auto const n = static_cast<std::uint64_t>(1000 - i);
+        c0.functions.push_back({name, static_cast<std::uint32_t>(0x1000'0000U + 0x100U * i), n});
+        all.functions.push_back(
+          {std::move(name), static_cast<std::uint32_t>(0x1000'0000U + 0x100U * i), n});
+        c0.counted += n;
+    }
+    c1.functions.push_back({"core1Loop()", 0x1000'8000U, 8});
+    c1.counted = 8;
+    all.functions.push_back({"core1Loop()", 0x1000'8000U, 8});
+    all.counted       = c0.counted + c1.counted;
+    c0.samples        = c0.counted;
+    c1.samples        = c1.counted;
+    all.samples       = all.counted;
+    s->profile.result = RankedProfile{
+      .lasted   = std::chrono::seconds{2},
+      .byItself = true,
+      .views    = {all, c0, c1}
+    };
+    s->profile.resultRequest = {.cores = 3, .duration = std::chrono::seconds{2}};
+    return s;
+}
+
+void profilePage() {
+    Window w{10};
+    w.resize(120, 40);
+    w.app->inspection = std::make_shared<TargetInspector::Snapshot const>();
+    w.screen->input("P");
+    CHECK(w.app->panel() == Tab::profile && contains(w.text(), "🔥 Profile")
+            && contains(w.text(), "no profile yet"),
+          "P: the profile page, what is missing and how to get it");
+    // what to sample: each in the dialog, a choice clicked
+    CHECK(clickText(w, "✎ 10 s …") && contains(w.text(), "⏱ How long the profile samples"),
+          "the time: a dialog");
+    CHECK(clickText(w, "5 s") && !w.app->dialog->open && contains(w.text(), "✎ 5 s …"),
+          "a choice answers: 5 s");
+    CHECK(clickText(w, "✎ the attached core …")
+            && contains(w.text(), "🧮 The cores the profile samples"),
+          "the cores: a dialog");
+    CHECK(clickText(w, "cores 0 1") && contains(w.text(), "✎ cores 0 and 1 …"),
+          "both cores chosen");
+    CHECK(clickText(w, "✎ 5 s …"), "the time again");
+    w.screen->input("11min\r");   // over the field's text: it is selected as the dialog opens
+    CHECK(w.app->dialog->open && contains(w.text(), "not a time from 1 ms to 10 min"),
+          "eleven minutes: said in the dialog, which stays");
+    w.screen->input("\x1b");
+    CHECK(clickText(w, "▶ Start") && lastAct<action::StartProfile>(w) != nullptr
+            && lastAct<action::StartProfile>(w)->request.cores == 3
+            && lastAct<action::StartProfile>(w)->request.duration == std::chrono::seconds{5},
+          "Start: what the page chose, to the printer");
+
+    // running: its progress, Cancel
+    auto running             = std::make_shared<TargetInspector::Snapshot>();
+    running->profile.running = true;
+    running->profile.request = {.cores = 3, .duration = std::chrono::seconds{5}};
+    running->profile.started = Clock::now();
+    w.app->inspection        = running;
+    w.frame();
+    w.screen->input("");
+    CHECK(contains(w.text(), "Profile · sampling")
+            && contains(w.text(), "● sampling cores 0 and 1 for 5 s")
+            && contains(w.text(), " of 5 s") && !contains(w.text(), "▶ Start"),
+          "running: said in the head and the page, no second start");
+    CHECK(clickText(w, "■ Cancel") && lastAct<action::StopProfile>(w) != nullptr, "Cancel ends it");
+
+    // the result: the views, the table, its rows scrolling
+    w.app->inspection = profiled(60);
+    w.frame();
+    w.screen->input("");
+    auto rows  = rowsOf(w.text());
+    auto table = rowOf(rows, "─ 🔥 61 functions · rows 1-");
+    CHECK(table && contains(w.text(), "◉ all cores") && contains(w.text(), "Profile · 61 functions")
+            && contains(w.text(), "1,000") && contains(rows[*table + 1], "cum.  function"),
+          "all cores first: the table of functions with its heading");
+    CHECK(contains(w.text(), "Kvasir::Queued<Kvasir::Hw<…>>::onInterruptOfTheBus()"),
+          "a long name shortened as the other pages do");
+    CHECK(contains(w.text(), "58238 samples over 2 s (29,119/s)"),
+          "the totals line, the rate in samples a second");
+    if(!table) { return; }
+    w.screen->input(
+      sgrMouse(65, 20, static_cast<int>(*table) + 4));   // the wheel down, over the table
+    rows = rowsOf(w.text());
+    CHECK(contains(rows[*table], "rows 4-"), "the wheel: three rows on");
+    w.screen->input("\x1b[6~");   // PgDn
+    rows = rowsOf(w.text());
+    CHECK(rowOf(rows, "─ 🔥 61 functions · rows 4-") == std::nullopt, "PgDn: a page on");
+    w.screen->input("\x1b[C");   // right: core 0
+    CHECK(contains(w.text(), "◉ core 0") && contains(w.text(), "🔥 60 functions · rows 1-"),
+          "→ the next core, its table from the top");
+    CHECK(clickText(w, "○ core 1") && contains(w.text(), "◉ core 1")
+            && contains(w.text(), "core1Loop()") && contains(w.text(), "8 samples over 2 s"),
+          "a click picks a core");
+
+    // narrow: a name gets what the numbers leave, its end kept
+    w.resize(44, 30);
+    rows           = rowsOf(w.text());
+    auto const one = rowOf(rows, "8 100.0 % 100.0 %  …re1Loop()");
+    CHECK(one && rtx::cellWidth(rows[*one]) <= 44,
+          "narrow: the numbers whole, the name shortened to its end");
+
+    // a failed start: said in the page, Clear takes it away
+    auto failed           = std::make_shared<TargetInspector::Snapshot>();
+    failed->profile.error = "not started: this probe reaches one core";
+    w.app->inspection     = failed;
+    w.resize(120, 40);
+    CHECK(contains(w.text(), "✘ not started: this probe reaches one core")
+            && clickText(w, "🗑 Clear") && lastAct<action::ClearProfile>(w) != nullptr,
+          "a refused start in the page; Clear");
 }
 
 }   // namespace
@@ -395,17 +555,19 @@ int main(int    argc,
     return uc_log::test::run(argc,
                              argv,
                              {
-                               {      "messagesPanel",       messagesPanel},
-                               {     "helpAndDetails",      helpAndDetails},
-                               {        "filterPanel",         filterPanel},
-                               {  "filterFromTheLine",   filterFromTheLine},
-                               {       "metricsPanel",        metricsPanel},
-                               { "metricsWindowGrows",  metricsWindowGrows},
-                               {"metricsTableScrolls", metricsTableScrolls},
-                               {       "settingsPage",        settingsPage},
-                               {     "markerSwitches",      markerSwitches},
-                               {       "debuggerPage",        debuggerPage},
-                               {         "healthPage",          healthPage},
-                               {       "inspectPages",        inspectPages}
+                               {       "messagesPanel",        messagesPanel},
+                               {      "helpAndDetails",       helpAndDetails},
+                               {         "filterPanel",          filterPanel},
+                               {   "filterFromTheLine",    filterFromTheLine},
+                               {        "metricsPanel",         metricsPanel},
+                               {  "metricsWindowGrows",   metricsWindowGrows},
+                               { "metricsTableScrolls",  metricsTableScrolls},
+                               {        "settingsPage",         settingsPage},
+                               {      "markerSwitches",       markerSwitches},
+                               {        "debuggerPage",         debuggerPage},
+                               {"debuggerPageOfAProbe", debuggerPageOfAProbe},
+                               {          "healthPage",           healthPage},
+                               {        "inspectPages",         inspectPages},
+                               {         "profilePage",          profilePage}
     });
 }

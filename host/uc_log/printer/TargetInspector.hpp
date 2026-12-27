@@ -1,10 +1,11 @@
 #pragma once
 
 #include "uc_log/printer/Clock.hpp"
-#include "uc_log/printer/CortexM.hpp"
 #include "uc_log/printer/HaltCapture.hpp"
 #include "uc_log/printer/MapSymbols.hpp"
 #include "uc_log/printer/PanicRaise.hpp"
+#include "uc_log/printer/Profile.hpp"
+#include "uc_log/printer/ProfileRank.hpp"
 #include "uc_log/printer/RecordReader.hpp"
 #include "uc_log/printer/SymbolMatch.hpp"
 #include "uc_log/printer/TargetOp.hpp"
@@ -19,7 +20,6 @@
 #include <filesystem>
 #include <format>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,7 +34,8 @@
 /// The TUI's view into the running target, the parts of kvasir_bench.py a printer can do alone:
 /// the sanitizer counter (`ub`), the fault and panic records and the last halt (`crash`), the
 /// painted stacks (`stack`), the trace rings (`trace`), watched variables (`peek --watch`), a
-/// PC-sampling profile (`profile`) and raising a panic (`panic`). Symbols come from the linker map
+/// PC-sampling profile (`profile`: the transport's ProfileStart / ProfilePoll / ProfileStop, as the control socket's
+/// `sample`) and raising a panic (`panic`). Symbols come from the linker map
 /// (MapSymbols), the records through RecordReader, memory through Hooks::target (the reader's TargetPort) - from this
 /// object's own thread, never the UI's, and in pieces small enough that the RTT reads go on between them.
 namespace uc_log::printer {
@@ -124,24 +125,26 @@ public:
 
         std::vector<Watch> watches;
 
-        struct ProfileRow {
-            std::string   name;
-            std::uint64_t samples{};
+        /// The profile the page started: the one running now, and the last one that ended, ranked by the map.
+        struct ProfileRun {
+            bool running{};    // started, its end not in yet
+            bool stopping{};   // a ProfileStop went out: asked for, or past its time
+            bool byItself{};   // the transport samples by itself (from the first poll)
+            target_op::ProfileStart      request{};   // what the running one samples
+            Clock::time_point            started{};
+            std::string                  error;    // why the last start, or the last run, failed
+            std::optional<RankedProfile> result;   // the last that ended
+            target_op::ProfileStart      resultRequest{};   // what it was asked for
+            bool                         endedEarly{};      // stopped on request, before its time
         };
 
-        bool                    profiling{};
-        std::uint64_t           profileSamples{};
-        std::uint64_t           profileNone{};      // 0xFFFFFFFF: halted, or Secure code
-        std::uint64_t           profileOutside{};   // in no function of the map
-        double                  profileSeconds{};
-        std::vector<ProfileRow> profile;
-        std::string             profileError;
+        ProfileRun profile;
 
         std::string panicRaise;       // the last raisePanic()'s outcome
         std::string recordsCleared;   // the last clearRecords()'s outcome
     };
 
-    enum class Page : std::uint8_t { none, health, trace, watch, profile };
+    enum class Page : std::uint8_t { none, health, trace, watch };
 
     static constexpr std::uint32_t maxWatchBytes = 64;
     static constexpr auto          callTimeout   = std::chrono::milliseconds{1000};
@@ -293,35 +296,42 @@ public:
         changed();
     }
 
-    void startProfile() {
+    /// Samples the program counter as `request` asks (on the worker; the page's progress and result in
+    /// Snapshot::profile). Empty, or why not: one runs, or waits to start.
+    std::string_view startProfile(target_op::ProfileStart request) {
         {
             std::scoped_lock<std::mutex> const lock{mutex_};
-            state_.profiling = true;
-            state_.profileError.clear();
+            if(state_.profile.running || profileStart_) {
+                return "a profile runs already: ■ Cancel ends it";
+            }
+            profileStart_   = request;
+            profileStopDue_ = false;
+            // the last result and error go at once: what the page shows next is this start's
+            state_.profile.result.reset();
+            state_.profile.error.clear();
+            state_.profile.endedEarly = false;
+            profileRaw_.reset();
         }
+        changed();
         wake();
-        changed();
+        return {};
     }
 
+    /// The running profile ends now; what it sampled until then is its result.
     void stopProfile() {
+        profileStopDue_ = true;
+        wake();
+    }
+
+    /// The last result and error go (not the running profile).
+    void clearProfile() {
         {
             std::scoped_lock<std::mutex> const lock{mutex_};
-            state_.profiling = false;
-            rankProfileLocked();
+            state_.profile.result.reset();
+            state_.profile.error.clear();
+            profileRaw_.reset();
         }
         changed();
-    }
-
-    void clearProfile() {
-        std::scoped_lock<std::mutex> const lock{mutex_};
-        pcCounts_.clear();
-        state_.profile.clear();
-        state_.profileSamples = 0;
-        state_.profileNone    = 0;
-        state_.profileOutside = 0;
-        state_.profileSeconds = 0;
-        state_.profileError.clear();
-        changedLater_ = true;
     }
 
     /// Make the core call Kvasir::Panic::raise(cause), as the control socket's `raise_panic` (PanicRaise.hpp) -
@@ -357,10 +367,8 @@ public:
     }
 
 private:
-    static constexpr std::uint32_t pcsrNone  = 0xFFFF'FFFFU;
-    static constexpr std::size_t   pcsrReads = 64;
-
-    using Clock = uc_log::printer::Clock;
+    /// How often a running profile's progress is drawn anew.
+    static constexpr std::chrono::milliseconds profileProgressEvery{250};
 
     // remote_fmt's call-site tags (catalog.hpp): one per log line, named after the whole format
     // string, in an INFO section at address 0 - symbols of the map that are not in the target
@@ -463,8 +471,7 @@ private:
             }
         }
         reader_.forget();
-        pcCounts_.clear();
-        state_.profile.clear();
+        if(profileRaw_) { state_.profile.result = rankProfile(*profileRaw_, *symbols_); }
         recordsDue_ = true;
         stacksDue_  = true;
         changed();
@@ -575,82 +582,115 @@ private:
         changedLater_ = true;
     }
 
-    void sampleProfile() {
-        auto const start = Clock::now();
-        if(!profileChecked_) {
-            std::string error;
-            auto const  demcr = readWord(cortex_m::demcr, error);
-            if(!demcr) {
-                profileFailed(error);
-                return;
-            }
-            if((*demcr & cortex_m::demcrTrcena) == 0) {
-                profileFailed("DEMCR.TRCENA is clear: the DWT is off, DWT_PCSR reads nothing");
-                return;
-            }
-            profileChecked_ = true;
+    // ---- the profile: started, then followed as the control socket's `sample` follows its own (ProfileFollow) ----
+
+    void profileFailed(std::string why) {
+        std::scoped_lock<std::mutex> const lock{mutex_};
+        state_.profile.running  = false;
+        state_.profile.stopping = false;
+        state_.profile.error    = std::move(why);
+        profileFollow_.reset();
+        changedLater_ = true;
+    }
+
+    void doStartProfile(target_op::ProfileStart const& request) {
+        // a start that is refused shows only why: the last result went already, at the request (startProfile)
+        if(!connected()) {
+            profileFailed("not started: no target session - the log does not run");
+            return;
         }
-        std::vector<TargetOp> const reads(pcsrReads,
-                                          TargetOp{
-                                            target_op::Read{cortex_m::dwtPcsr, 4}
-        });
-        auto                        r = access(reads);
-        if(!r) {
-            profileFailed(r.error());
+        auto const started = access({TargetOp{request}});
+        if(!started) {
+            profileFailed("not started: " + started.error());
             return;
         }
         std::scoped_lock<std::mutex> const lock{mutex_};
-        for(auto const& d : *r) {
-            auto const pc = records::word(d, 0);
-            if(pc == pcsrNone) {
-                ++state_.profileNone;
-                continue;
-            }
-            ++pcCounts_[pc & ~1U];
-            ++state_.profileSamples;
+        auto&                              p = state_.profile;
+        p.running                            = true;
+        p.stopping                           = false;
+        p.byItself                           = false;
+        p.request                            = request;
+        p.started                            = Clock::now();
+        p.error.clear();
+        p.result.reset();
+        profileRaw_.reset();
+        profileFollow_.emplace(request.duration);
+        profileCancelled_ = false;
+        lastProgress_     = p.started;
+        changedLater_     = true;
+    }
+
+    // one look at the running profile: its end ranked, or the next step
+    void followProfile() {
+        auto const polled = access({TargetOp{target_op::ProfilePoll{}}});
+        if(!polled) {
+            // whatever keeps the target from answering: the profile is not left running for nobody
+            static_cast<void>(access({TargetOp{target_op::ProfileStop{}}}));
+            profileFailed(polled.error());
+            return;
         }
-        state_.profileSeconds += std::chrono::duration<double>(Clock::now() - start).count();
-        if(Clock::now() - lastRank_ > std::chrono::milliseconds{500}) {
-            lastRank_ = Clock::now();
-            rankProfileLocked();
+        auto profile = polledProfile(*polled);
+        if(!profile) {
+            profileFailed(profile.error());
+            return;
+        }
+        if(profile->state == Profile::State::ended) {
+            std::shared_ptr<MapSymbols const> symbols;
+            {
+                std::scoped_lock<std::mutex> const lock{mutex_};
+                symbols = symbols_;
+            }
+            // ranked outside the lock: the snapshot stays readable meanwhile
+            auto                               ranked = rankProfile(*profile, *symbols);
+            std::scoped_lock<std::mutex> const lock{mutex_};
+            auto&                              p = state_.profile;
+            p.running                            = false;
+            p.stopping                           = false;
+            p.result                             = std::move(ranked);
+            p.resultRequest                      = p.request;
+            // cancelled only when the stop that ended it was the Cancel's: one pressed as the profile ended by
+            // itself, or a stop past its time, leaves it a profile of its whole time
+            p.endedEarly    = profileCancelled_;
+            profileStopDue_ = false;
+            profileRaw_     = std::move(*profile);
+            profileFollow_.reset();
             changedLater_ = true;
+            return;
         }
-    }
-
-    void profileFailed(std::string const& why) {
-        std::scoped_lock<std::mutex> const lock{mutex_};
-        state_.profileError = why;
-        state_.profiling    = false;
-        profileChecked_     = false;
-        changedLater_       = true;
-    }
-
-    void rankProfileLocked() {
-        // by the symbol's address: one row per symbol, in address order before the sort by samples (ties stay
-        // in that order, not in pointer order)
-        std::map<std::uint32_t, std::pair<MapSymbol const*, std::uint64_t>> bySymbol;
-        std::uint64_t                                                       outside = 0;
-        bool allZero = !pcCounts_.empty();
-        for(auto const& [pc, n] : pcCounts_) {
-            if(pc != 0) { allZero = false; }
-            if(auto const* s = symbols_->containing(pc)) {
-                auto& row = bySymbol[s->address];
-                row.first = s;
-                row.second += n;
-            } else {
-                outside += n;
+        auto const        now = Clock::now();
+        Clock::time_point started;
+        {
+            std::scoped_lock<std::mutex> const lock{mutex_};
+            state_.profile.byItself = profile->byItself;
+            started                 = state_.profile.started;
+        }
+        if(!profileFollow_) {
+            // running without its follow (doStartProfile emplaces it): ends as one that did not end
+            profileFailed(std::string{profileNotEnded});
+            return;
+        }
+        auto const cancel = profileStopDue_.load();
+        auto const step   = profileFollow_->running(
+          std::chrono::duration_cast<std::chrono::microseconds>(now - started),
+          cancel);
+        if(step == ProfileFollow::Step::givenUp) {
+            profileFailed(std::string{profileNotEnded});
+            return;
+        }
+        if(step == ProfileFollow::Step::stop) {
+            if(auto const stopped = access({TargetOp{target_op::ProfileStop{}}}); !stopped) {
+                profileFailed(stopped.error());
+                return;
             }
+            profileCancelled_ = cancel;
+            std::scoped_lock<std::mutex> const lock{mutex_};
+            state_.profile.stopping = true;
+            changedLater_           = true;
         }
-        state_.profileOutside = outside;
-        if(allZero) {
-            state_.profileError = "DWT_PCSR reads 0: this core has no DWT_PCSR (Armv6-M)";
+        if(now - lastProgress_ >= profileProgressEvery) {
+            lastProgress_ = now;
+            changedLater_ = true;   // its progress, drawn from the start time
         }
-        state_.profile.clear();
-        for(auto const& [address, row] : bySymbol) {
-            state_.profile.push_back({row.first->name, row.second});
-        }
-        std::ranges::stable_sort(state_.profile, std::greater{}, &Snapshot::ProfileRow::samples);
-        if(state_.profile.size() > 200) { state_.profile.resize(200); }
     }
 
     void doRaisePanic(std::uint32_t cause) {
@@ -807,10 +847,9 @@ private:
             if(hooks_.target != nullptr) {
                 auto const s = hooks_.target->sessionCount();
                 if(s != sessions) {
-                    sessions        = s;
-                    recordsDue_     = true;
-                    stacksDue_      = true;
-                    profileChecked_ = false;
+                    sessions    = s;
+                    recordsDue_ = true;
+                    stacksDue_  = true;
                 }
             }
             if(connected()) {
@@ -844,25 +883,46 @@ private:
                     lastWatches = now;
                     readWatches();
                 }
-                bool profiling = false;
-                {
-                    std::scoped_lock<std::mutex> const lock{mutex_};
-                    profiling = state_.profiling;
-                }
-                if(profiling) {
-                    sampleProfile();
-                    if(changedLater_.exchange(false)) { changed(); }
-                    continue;   // back to back, as kvasir_bench.py profile
-                }
             } else {
                 panicCause_ = -1;
                 if(clearDue_.exchange(false)) { clearDone("not cleared: no target session"); }
             }
+            if(auto const start = takeProfileStart()) { doStartProfile(*start); }
+            bool running  = false;
+            bool byItself = false;
+            {
+                std::scoped_lock<std::mutex> const lock{mutex_};
+                running  = state_.profile.running;
+                byItself = state_.profile.byItself;
+            }
+            if(running) {
+                followProfile();
+                if(!byItself) {
+                    // every poll is a burst of reads: the next one at once, as kvasir_bench.py profile
+                    if(changedLater_.exchange(false)) { changed(); }
+                    continue;
+                }
+            }
             if(changedLater_.exchange(false)) { changed(); }
             std::unique_lock<std::mutex> lock{wakeMutex_};
-            wake_.wait_for(lock, st, std::chrono::milliseconds{100}, [&] { return woken_; });
+            wake_.wait_for(lock,
+                           st,
+                           running ? profilePollEvery : std::chrono::milliseconds{100},
+                           [&] { return woken_; });
             woken_ = false;
         }
+        // a profile left running would be nobody's: the transport is told to end it
+        bool running = false;
+        {
+            std::scoped_lock<std::mutex> const lock{mutex_};
+            running = state_.profile.running;
+        }
+        if(running) { static_cast<void>(access({TargetOp{target_op::ProfileStop{}}})); }
+    }
+
+    std::optional<target_op::ProfileStart> takeProfileStart() {
+        std::scoped_lock<std::mutex> const lock{mutex_};
+        return std::exchange(profileStart_, std::nullopt);
     }
 
     Hooks hooks_;
@@ -872,8 +932,8 @@ private:
     std::shared_ptr<MapSnapshot const>     map_;   // the parse symbols_ points into
     std::shared_ptr<MapSymbols const>      symbols_{std::make_shared<MapSymbols const>()};
     records::Places                        places_;   // where this map's image keeps its records
-    std::map<std::uint32_t, std::uint64_t> pcCounts_;
-    Clock::time_point                      lastRank_{};
+    std::optional<target_op::ProfileStart> profileStart_;   // asked for, not started yet
+    std::optional<Profile> profileRaw_;   // the last result's counts: ranked anew with a new map
 
     // the worker's own: the ring descriptors and layouts it read once per map load
     records::RecordReader reader_{[this](std::vector<TargetOp> const& ops) { return access(ops); }};
@@ -885,8 +945,14 @@ private:
     std::atomic<bool>          changedLater_{false};
     std::atomic<std::int64_t>  panicCause_{-1};
     std::atomic<bool>          clearDue_{false};
-    std::atomic<bool>          profileChecked_{false};
+    std::atomic<bool>          profileStopDue_{false};
     std::atomic<std::uint64_t> version_{0};
+
+    // the worker's own: the running profile's follower, whether the stop it sent was the Cancel's, and when its
+    // progress was drawn last
+    std::optional<ProfileFollow> profileFollow_;
+    bool                         profileCancelled_{};
+    Clock::time_point            lastProgress_{};
 
     std::mutex               wakeMutex_;
     Clock::ConditionVariable wake_;

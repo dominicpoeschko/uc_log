@@ -11,6 +11,8 @@
 #include "uc_log/printer/PageForm.hpp"
 #include "uc_log/printer/PanelRows.hpp"
 #include "uc_log/printer/PrinterModel.hpp"
+#include "uc_log/printer/ProbeInUse.hpp"
+#include "uc_log/printer/ProbeNames.hpp"
 #include "uc_log/printer/SocketPortStatus.hpp"
 #include "uc_log/printer/StatusBadges.hpp"
 #include "uc_log/printer/TargetOp.hpp"
@@ -23,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fmt/format.h>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -36,21 +39,70 @@ struct PrinterFacts {
     std::vector<DuplexChannelInfo> duplex;
     Statistics                     statistics;
     TargetPort::LinkStatus         link;
+    std::optional<ProbeInUse>      probe{};   // the last connection's; nullopt before the first
     bool                           halted{};
     bool                           flashing{};
     std::vector<TargetPort::Probe> probes;
+    std::string tool{};   // what the printer is connected through (TargetPort::toolName)
 };
 
-/// The debugger page's choices, the window's until it connects: USB with a probe, or IP with a host.
+/// The debugger page's choices, the window's until it connects: a way to the probe, and which one there. `kvasir`
+/// (--backend probe): through a Kvasir debug probe, the only kind a search is for.
 struct DebuggerChoice {
-    bool          usb{true};
-    std::string   probe;   // "" the only J-Link on USB
+    ConnectBy     by{ConnectBy::usb};
+    bool          kvasir{};
+    std::string   probe;   // "" the only one on USB, the only Kvasir probe that answers
     std::string   host;
     std::uint8_t  resetType{0};
     std::uint32_t noLogTimeout{15};
+
+    /// Another way. The probe named stays where the way knows the name: on USB a Kvasir probe has its serial number
+    /// alone.
+    void choose(ConnectBy way) {
+        by = way;
+        if(kvasir && way == ConnectBy::usb && !uc_log::probe::usb::serialOf(probe)) {
+            probe.clear();
+        }
+    }
 };
 
 using Page = PageForm<WindowAction>;
+
+/// What the debugger page's Connect connects to, said in a few words.
+inline std::string connectionText(DebuggerChoice const& choice) {
+    if(choice.by == ConnectBy::address) {
+        return fmt::format("the {} at {}",
+                           choice.kvasir ? "Kvasir probe" : "J-Link",
+                           choice.host.empty() ? "-" : choice.host);
+    }
+    if(choice.kvasir && choice.by == ConnectBy::usb) {
+        auto const serial = uc_log::probe::usb::serialOf(choice.probe);
+        return choice.probe.empty()
+               ? std::string{"the only Kvasir probe on USB"}
+               : fmt::format("the Kvasir probe {} on USB",
+                             serial ? serialText(*serial, true) : choice.probe);
+    }
+    if(choice.kvasir) {
+        return choice.probe.empty()
+               ? std::string{"the only Kvasir probe that answers a search"}
+               : fmt::format("the Kvasir probe \"{}\" a search finds", choice.probe);
+    }
+    return fmt::format("the J-Link {}",
+                       choice.probe.empty() ? std::string{"on USB (the only one)"}
+                                            : fmt::format("\"{}\"", choice.probe));
+}
+
+/// The probe of the last connection, as far as the transport told it: "Kvasir probe 00C0FFEE on USB · build 1.2 ·
+/// SWCLK 25000 kHz", "J-Link 123 on USB".
+inline std::string probeText(ProbeInUse const& probe,
+                             bool              kvasir) {
+    auto text
+      = fmt::format("{} {}", kvasir ? "Kvasir probe" : "J-Link", serialText(probe.serial, kvasir));
+    if(probe.way) { text += *probe.way == ProbeWay::usb ? " on USB" : " on the network"; }
+    if(!probe.build.empty()) { text += fmt::format(" · build {}", probe.build); }
+    if(probe.swclk) { text += fmt::format(" · SWCLK {} kHz", probe.swclk->count); }
+    return text;
+}
 
 namespace Detail {
     inline PanelPart gap() { return label(" "); }
@@ -205,7 +257,8 @@ inline Page settingsForm(PrinterFacts const& f,
 }
 
 /// The debugger: the link as the probe reports it, the core (go, halt, breakpoints), the target (reset, flash, the
-/// probe itself), the reset type, the connection (USB and its probes, or IP and its host), the no-log reconnect.
+/// probe itself), the reset type, the connection (the probe it had last; USB or a search and the probes there, or IP and
+/// its host), the no-log reconnect.
 inline Page debuggerForm(PrinterFacts const&   f,
                          DebuggerChoice const& choice) {
     using namespace Detail;
@@ -251,32 +304,40 @@ inline Page debuggerForm(PrinterFacts const&   f,
     }
     resets.push_back(std::move(row));
 
-    auto& connection = p.box("🔌 Connection", true);
-    connection.push_back(
-      {p.option("USB", choice.usb, WindowAction{action::UseUsb{true}}),
-       p.option("IP", !choice.usb, WindowAction{action::UseUsb{false}}),
-       gap(),
-       label(choice.usb ? fmt::format("the J-Link {}",
-                                      choice.probe.empty() ? std::string{"on USB (the only one)"}
-                                                           : fmt::format("\"{}\"", choice.probe))
-                        : fmt::format("the J-Link at {}", choice.host.empty() ? "-" : choice.host)),
-       gap(),
-       p.button("⏎ Connect", WindowAction{action::Connect{}}, ButtonLook::go)});
-    if(choice.usb) {
-        connection.push_back({p.option("any: the only J-Link on USB",
-                                       choice.probe.empty(),
-                                       WindowAction{action::PickProbe{}})});
+    auto&      connection = p.box("🔌 Connection", true);
+    auto const way        = [&](std::string_view text, ConnectBy by) {
+        return p.option(text, choice.by == by, WindowAction{action::ChooseWay{by}});
+    };
+    if(f.probe) {
+        connection.push_back({label("last connection: " + probeText(*f.probe, choice.kvasir))});
+    }
+    PanelRow ways{way("USB", ConnectBy::usb)};
+    if(choice.kvasir) { ways.push_back(way("search", ConnectBy::search)); }
+    ways.push_back(way("IP", ConnectBy::address));
+    ways.push_back(gap());
+    ways.push_back(label(connectionText(choice)));
+    ways.push_back(gap());
+    ways.push_back(p.button("⏎ Connect", WindowAction{action::Connect{}}, ButtonLook::go));
+    connection.push_back(std::move(ways));
+    if(choice.by != ConnectBy::address) {
+        connection.push_back(
+          {p.option(fmt::format("any: {}", anyProbeText(choice.kvasir, choice.by)),
+                    choice.probe.empty(),
+                    WindowAction{action::PickProbe{}})});
         for(auto const& probe : f.probes) {
-            auto const serial = std::to_string(probe.serialNumber);
-            auto       text   = fmt::format("{} {}{}",
-                                            probe.onUsb ? "USB" : "IP ",
+            if(!reachedBy(probe, choice.kvasir, choice.by)) { continue; }
+            auto const serial = serialText(probe.serialNumber, probe.kvasir);
+            auto       text   = fmt::format("{}{}{}",
+                                            probe.onUsb    ? "USB "
+                                            : probe.kvasir ? ""
+                                                           : "IP  ",
                                             probe.product.empty() ? "" : probe.product + " ",
                                             serial);
             if(!probe.nickName.empty()) { text += fmt::format(" \"{}\"", probe.nickName); }
-            if(!probe.onUsb) { text += " (by serial number)"; }
-            bool const chosen = choice.probe == serial
-                             || (!probe.nickName.empty() && choice.probe == probe.nickName);
-            connection.push_back({p.option(text, chosen, WindowAction{action::PickProbe{serial}})});
+            if(!probe.onUsb && !probe.kvasir) { text += " (by serial number)"; }
+            connection.push_back({p.option(text,
+                                           asksFor(choice.probe, probe),
+                                           WindowAction{action::PickProbe{serial}})});
         }
         connection.push_back({p.button("✎ Name …", WindowAction{action::Edit{Field::probe}}),
                               p.button("🔍 List the probes", WindowAction{action::ListProbes{}})});
@@ -304,7 +365,8 @@ inline Page statisticsForm(PrinterFacts const&                   f,
       = std::chrono::duration_cast<std::chrono::seconds>(now - s.sessionStartTime).count();
     auto& rows = p.box("📊 This session", true);
     rows.push_back(
-      {label(fmt::format("up {}h {:02}m {:02}s · J-Link ", up / 3600, (up % 3600) / 60, up % 60)),
+      {label(
+         fmt::format("up {}h {:02}m {:02}s · {} ", up / 3600, (up % 3600) / 60, up % 60, f.tool)),
        toned(s.lastJLinkState ? Tone::ok : Tone::bad,
              s.lastJLinkState ? "connected" : "not connected"),
        label(" · reconnections "),

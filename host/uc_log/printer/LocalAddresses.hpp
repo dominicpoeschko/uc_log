@@ -54,6 +54,27 @@ inline std::vector<LocalAddress> localAddresses() {
     return out;
 }
 
+/// The IPv4 addresses of the interfaces that are up and take multicast, loopback too where it does: where a question
+/// to a multicast group is sent from, once on each (a datagram to a group otherwise leaves by the default route's
+/// interface alone). Empty when the interfaces cannot be read.
+inline std::vector<std::string> multicastIpv4Sources() {
+    ifaddrs* list = nullptr;
+    if(getifaddrs(&list) != 0) { return {}; }
+    std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> const owner{list, &freeifaddrs};
+    std::vector<std::string>                               out;
+    for(auto const* a = list; a != nullptr; a = a->ifa_next) {
+        if(a->ifa_addr == nullptr || a->ifa_addr->sa_family != AF_INET) { continue; }
+        if((a->ifa_flags & IFF_UP) == 0 || (a->ifa_flags & IFF_MULTICAST) == 0) { continue; }
+        sockaddr_in in{};
+        std::memcpy(&in, a->ifa_addr, sizeof in);
+        std::array<char, INET_ADDRSTRLEN> text{};
+        if(inet_ntop(AF_INET, &in.sin_addr, text.data(), text.size()) == nullptr) { continue; }
+        std::string address{text.data()};
+        if(std::ranges::find(out, address) == out.end()) { out.push_back(std::move(address)); }
+    }
+    return out;
+}
+
 /// Whether `text` is an IPv4 or IPv6 address (what a bind takes; no host names).
 inline bool isIpAddress(std::string const& text) {
     std::array<unsigned char, sizeof(in6_addr)> buf{};

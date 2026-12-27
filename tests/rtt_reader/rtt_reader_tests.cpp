@@ -4,10 +4,10 @@
 // headers six times and linked six times, x4.7 the cost of one.
 #include "support/Check.hpp"
 #include "support/FakeJLink.hpp"
-#include "uc_log/printer/JLinkRttReaderImpl.hpp"
+#include "uc_log/printer/RttReaderImpl.hpp"
 
 // the reader's members for the fake, every one of them (the printer instantiates the J-Link's in ReaderJLink.cpp)
-template struct BasicJLinkRttReader<uc_log_test_rtt_reader::FakeTransport>;
+template struct BasicRttReader<uc_log_test_rtt_reader::FakeTransport>;
 
 #include "rtt_reader/boots_tests.hpp"
 #include "rtt_reader/decode_tests.hpp"

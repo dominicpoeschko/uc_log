@@ -4,16 +4,23 @@
 #include "remote_fmt/wire.hpp"
 #include "uc_log/detail/Lifetimebound.hpp"
 #include "uc_log/printer/Clock.hpp"
+#include "uc_log/printer/ProbeInUse.hpp"
+#include "uc_log/printer/ReaderPort.hpp"
 #include "uc_log/printer/RttBlockInfo.hpp"
 #include "uc_log/printer/RttChannelMap.hpp"
+#include "uc_log/printer/RunningImage.hpp"
 #include "uc_log/printer/TargetHealth.hpp"
 #include "uc_log/printer/TargetPort.hpp"
+#include "uc_log/printer/Unfinished.hpp"
+#include "uc_log/printer/WrittenLog.hpp"
+#include "uc_log/printer/reader/ToldResets.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -26,6 +33,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace uc_log::printer {
@@ -38,7 +46,7 @@ class MessageLog;
 struct LandedReadOffset;
 
 namespace reader {
-    // the reader's protocols with state of their own (JLinkRttReaderImpl.hpp: the flash gate, the boot count, the
+    // the reader's protocols with state of their own (RttReaderImpl.hpp: the flash gate, the boot count, the
     // target ops; printer/reader/)
     template<typename TransportT>
     struct Parts;
@@ -47,16 +55,25 @@ namespace reader {
 /// Reads on the reader thread itself (ImageSource::onSessionStart / decodeGate); false = unreadable.
 using DirectMemoryRead = std::function<bool(std::uint32_t, std::span<std::byte>)>;
 
+/// Asked by what reads the target for long on the reader thread (the same two): true - a flash, a reset, another
+/// connection or the stop waits for the reader - and it returns at once, whatever it knows by then.
+using LeaveCheck = std::function<bool()>;
+
 /// Where a RAM image starts (ImageSource::ramImage), or why that is not known.
 using RamImageStartResult = std::expected<JLink::RamImageStart, std::string>;
 
-/// The probe and the target the reader connects to; host and probe change later through setConnection.
+/// The probe and the target the reader connects to; which probe changes later through setConnection.
 struct ReaderConnection {
     std::string   host{};         // a network J-Link; empty: USB
     std::string   device{};       // the J-Link device name
     std::uint32_t speed{};        // SWD, kHz
     std::string   probe{};        // by serial number or nickname; empty: the only one on USB
     std::string   scriptFile{};   // run at every connect (--jlink_script_file); empty: none
+    std::string
+      debugKeyFile{};   // the chip's debug key, read at every connect (--debug_key_file); empty: none
+    /// A Kvasir probe on USB (--usb_probe): `probe` is its serial number, empty the one there is. False: at `host`,
+    /// or without one the probe a search finds.
+    bool kvasirOnUsb{};
 };
 
 /// Where the reader's findings go (jlinkPrinter: the MessageLog and the merge queue; a test: its collector).
@@ -68,8 +85,16 @@ struct ReaderSink {
     std::function<void(std::size_t, std::string_view, std::optional<remote_fmt::catalog_id>)> entry;
     /// (unread boots, count from, count to), see printer/BootLedger.hpp - also said as a status error
     std::function<void(std::uint32_t, std::uint32_t, std::uint32_t)> unreadBoots{};
-    /// the count of boots that logged starts again (the printer's own download), see restartBootCount
-    std::function<void()> bootCountRestart{};
+    /// the count of boots that logged starts again, and why (the printer's own download, a RAM the boot found lost
+    /// and what lost it): printer/reader/BootCount.hpp
+    std::function<void(std::string_view)> bootCountRestart{};
+    /// calls its argument once every line given to `entry` before is in the log file, with where that file stands then
+    /// - nullopt: they are not all written - (jlinkPrinter: behind its merge of the channels). Empty: at once, with a
+    /// log file of no name
+    std::function<void(std::function<void(std::optional<WrittenLog> const&)>)> afterWritten{};
+    /// every line given to `entry` until now out of the merge and in the log file when it returns, and where that file
+    /// stands - nullopt: they are not all written. Empty: a log file of no name
+    std::function<std::optional<WrittenLog>()> writeAll{};
 };
 
 /// What the reader asks about the image the target should run, at every session start (a rebuild between sessions
@@ -77,14 +102,23 @@ struct ReaderSink {
 struct ImageSource {
     std::function<RttBlockInfo()>
       block;   // the RTT control block: the map's address, or a RAM search
-    std::function<std::string()> hexFile;   // what flash() writes
+    std::function<std::string()> hexFile;   // what flash() writes, asked right before
     std::function<std::unordered_map<std::uint16_t, std::string>()>
-      catalog;   // the session's strings
+      catalog;   // the session's strings, asked once the decode gate is open
+    /// the text of the catalog `catalog` loaded last; empty: not known (the log a printer leaves when it is killed is
+    /// decoded with it by the next one)
+    std::function<std::string()> catalogText{};
+    /// the catalog in that file instead, until `catalog` is called again: the strings of a log another image wrote.
+    /// nullopt (or empty): it cannot be read
+    std::function<std::optional<std::unordered_map<std::uint16_t, std::string>>(
+      std::filesystem::path const&)>
+      catalogAt{};
     /// what the image says about its frames (jlinkPrinter: "FrameCheck" in the catalog); empty: either kind is taken
     std::function<remote_fmt::FrameCheck()> frameCheck{};
     /// the announced-reset block's address (Kvasir_SDK Runtime/AnnouncedReset.hpp, from the map); empty or nullopt:
     /// none. The printer arms it; when the firmware announces a reset of its own the session is closed and the probe
-    /// stays off the chip for announced_reset::printerPause.
+    /// stays off the chip for the pause it asks (host_rtt/AnnouncedReset.hpp, Block::pause()). A Kvasir debug probe
+    /// that reads the rings is told it too: it answers a reset announced while the printer is away (ProbeRtt).
     std::function<std::optional<std::uint32_t>()> announcedReset{};
     /// the address of the image's RTT epoch (detail/RttEpoch.hpp, from the map): fences every ring access of the
     /// printer's own RTT reading against a boot re-initialising the block. Empty or nullopt: none
@@ -92,14 +126,30 @@ struct ImageSource {
     /// the address of the image's count of boots that logged (the word after the epoch), also asked before every own
     /// flash or reset: the unread boots are counted by it (printer/BootLedger.hpp). Empty or nullopt: no count
     std::function<std::optional<std::uint32_t>()> loggedBoots{};
+    /// Where the image's vector tables are, from the map: by the one the core uses the wait behind a reset knows a boot
+    /// that runs (reader/EndedBoot.hpp). Empty or nullopt: not known
+    std::function<std::optional<printer::VectorTables>()> vectorTables{};
+    /// Whether a full ring cuts the image's records (LossPolicy::Silent; jlinkPrinter: no loss ledger in the map): what
+    /// is cut at the end of a ring that was full when a session began is then said as that, not as damage. Empty: no
+    std::function<bool()> cutsRecords{};
     /// set: the image lives in RAM (a Kvasir RAM_ONLY target) - a reset would boot flash, so flash and reset load it
     /// and start it at its vector table (JLink::flashRamImage); asked anew before each (a rebuild may move it)
     std::function<RamImageStartResult()> ramImage{};
+    /// behind the printer's own download of `hexFile`: that file's image is on the target. Empty: nobody asks
+    std::function<void()> downloaded{};
+    /// in the wait for a boot's control block, at every look for it, with a read of the target's RAM and the core's
+    /// registers (not of its flash: a boot ROM may drive it): whether the answers above are another build's from now
+    /// on. They are asked again at once then, else every healthCheckPeriod. Empty: nobody asks
+    std::function<bool(DirectMemoryRead const&)> stillWaiting{};
     /// asked after onSessionStart and then every decodeGatePoll while it says no: whether the log may be decoded with
     /// the files at hand (jlinkPrinter: the firmware check did not say "different"); empty: always
-    std::function<bool(DirectMemoryRead const&)> decodeGate{};
+    std::function<bool(DirectMemoryRead const&, LeaveCheck const&)> decodeGate{};
     /// at every session start, before the first log line is read (jlinkPrinter: the firmware check)
-    std::function<void(DirectMemoryRead const&)> onSessionStart{};
+    std::function<void(DirectMemoryRead const&, LeaveCheck const&)> onSessionStart{};
+    /// the image's own bytes from an address on, `size` at most (fewer: the image ends there): what the session needs
+    /// of the image's constants - its rings' names - with no read of the target's flash. nullopt (or empty): the
+    /// image does not hold them, or it is not known which image runs; the target is read
+    std::function<std::optional<std::vector<std::byte>>(std::uint32_t, std::size_t)> constants{};
 };
 
 /// How the reader treats the chip (the chip package's printer options), fixed for the reader's life.
@@ -119,16 +169,54 @@ struct ReaderOptions {
     std::optional<std::pair<std::uint32_t, std::uint32_t>> flashWindow{};
     bool                                                   directRtt{
       true};   // false: RTT through the J-Link DLL even where the printer could read it itself
+    /// on a transport whose probe reads RTT itself (a Kvasir debug probe's pump): the printer reads the rings through
+    /// it anyway, access by access
+    bool rttViaPrinter{false};
+    /// a target that is stuck, silent or locked up is not reset: not by the printer's checks, which say what they find
+    /// all the same (TargetHealth), and not by a Kvasir debug probe (its Attach says so). What is asked for - a reset,
+    /// a flash - is made
+    bool leaveStuck{false};
     /// on the reader thread before every connect (jlinkPrinter: SEGGER's daily EDU terms accepted for today - a
     /// session can run past midnight)
     std::function<void()> beforeConnect{};
+    /// on a transport whose probe reads RTT itself: the file the printer's place in the probe's stream is kept in,
+    /// as far as the log file has it, with a journal of what was received behind it (uc_log/probe/PlaceKeeper.hpp) - a
+    /// printer started after one that died writes what that one had not, and goes on from it. Empty: none, the probe is
+    /// told what the reader has
+    std::filesystem::path placeFile{};
+};
+
+// What a transport whose probe reads RTT itself keeps from one connection to the next (its place in the probe's
+// stream: TransportT::PumpResume, for TransportT::openPump); nothing for any other transport.
+template<typename TransportT>
+struct PumpResumeOf {
+    using type = std::monostate;
+};
+
+template<typename TransportT>
+    requires requires { typename TransportT::PumpResume; }
+struct PumpResumeOf<TransportT> {
+    using type = typename TransportT::PumpResume;
+};
+
+// What a transport whose probe frees a stuck target by itself keeps from one connection to the next: which of those
+// freeings the printer has said (TransportT::Freeings, uc_log/probe/Freeings.hpp); nothing for any other transport.
+template<typename TransportT>
+struct FreeingsOf {
+    using type = std::monostate;
+};
+
+template<typename TransportT>
+    requires requires { typename TransportT::Freeings; }
+struct FreeingsOf<TransportT> {
+    using type = typename TransportT::Freeings;
 };
 }   // namespace uc_log::printer
 
-// Templated on the transport so the reader loop (framing, liveness, overflow reporting,
-// reconnect policy) is testable with an in-memory fake instead of the JLink DLL.
-template<typename TransportT = JLink>
-struct BasicJLinkRttReader final : uc_log::printer::TargetPort {
+// The reader loop (framing, liveness, overflow reporting, reconnect policy), templated on its transport: the J-Link
+// DLL (jlink/JLink.hpp), a Kvasir debug probe (uc_log/probe/ProbeTransport.hpp), a host test's in-memory fake.
+template<typename TransportT>
+struct BasicRttReader final : uc_log::printer::ReaderPort {
     /// Signs of a stuck target the chip package names (printer/TargetHealth.hpp): ReaderOptions::park / stall.
     using ParkSignature  = uc_log::printer::ParkSignature;
     using StallSignature = uc_log::printer::StallSignature;
@@ -152,16 +240,19 @@ private:
     static constexpr auto        haltPoll           = std::chrono::milliseconds{10};
     // J-Link reset type 2: through the probe's nRESET pin (the reset line; the stall ladder's step 3 uses it too)
     static constexpr std::uint8_t resetTypeLine = 2;
-    // The halt/S_RESET_ST poll interval while passes read bytes: each poll is a probe round trip, and a target that
-    // halts or resets stops filling the rings, so the next empty pass brings back haltPoll. Kept a pass below the
+    // The halt/S_RESET_ST poll interval while passes read bytes (one did within it): each poll is a probe round trip
+    // and a turn of a probe in front of its pump, and a target that halts or resets stops filling the rings, so
+    // haltPoll is back busyHaltPoll after the last bytes. Kept a pass below the
     // frame timeout: a core halted mid-frame beside one that floods on must be seen as halted before its frame is
     // resynced away (RttChannel::drain resyncs only while no halt was seen).
-    // (JLinkRttReaderImpl.hpp: below RttChannel::frameTimeout, a static_assert)
+    // (RttReaderImpl.hpp: below RttChannel::frameTimeout, a static_assert)
     static constexpr auto busyHaltPoll          = std::chrono::milliseconds{50};
     using Health                                = uc_log::printer::TargetHealth<TransportT>;
     static constexpr auto     stallCheckAfter   = Health::stallCheckAfter;
     static constexpr auto     haltGracePeriod   = std::chrono::seconds{60};
     static constexpr unsigned flashAttempts     = 3;
+    static constexpr auto     reconnectPause    = std::chrono::milliseconds{1000};
+    static constexpr auto     reconnectPoll     = std::chrono::milliseconds{10};
     static constexpr auto     retryBootTime     = std::chrono::milliseconds{500};   // prepareRetry
     static constexpr auto     controlBlockPoll  = std::chrono::milliseconds{20};
     static constexpr auto     healthCheckPeriod = std::chrono::milliseconds{1000};
@@ -205,16 +296,37 @@ private:
     void serviceProbeListRequest();
 
     // The session's RTT: the printer's own where the map gives the control block's address (and the DLL's is not
-    // asked for), the J-Link DLL's otherwise (a block found by the DLL's RAM search).
+    // asked for), the J-Link DLL's otherwise (a block found by the DLL's RAM search). `announceBlock`: the image's
+    // announced-reset block, for a probe that reads the rings itself (it listens there while the printer is away).
     std::unique_ptr<uc_log::printer::RttSource<TransportT>>
     openRttSource(TransportT&                          jlink,
-                  uc_log::printer::RttBlockInfo const& blockInfo);
+                  uc_log::printer::RttBlockInfo const& blockInfo,
+                  std::optional<std::uint32_t>         announceBlock);
 
     std::optional<std::uint32_t> rttEpochAddress() const;
+    // the RTT epoch in the target's memory now; none: the image has none, or it cannot be read
+    std::optional<std::uint32_t> liveEpoch(TransportT& jlink) const;
 
     remote_fmt::FrameCheck frameCheckOfImage() const;
 
-    bool decodeAllowed(TransportT& jlink);
+    // How a source reads its rings' names: from the image, else from the target through the flash gate.
+    [[nodiscard]] uc_log::printer::DirectMemoryRead
+    nameRead(TransportT& jlink UC_LOG_LIFETIMEBOUND) const UC_LOG_LIFETIMEBOUND;
+
+    // Whether the log may be decoded with the build's files; `leave`: LeaveCheck.
+    bool decodeAllowed(TransportT&                        jlink,
+                       uc_log::printer::LeaveCheck const& leave);
+
+    // A flash, a reset, another connection or the stop waits for this thread.
+    [[nodiscard]] bool replacePending(std::stop_token const& stoken) const;
+
+    // A flash asked for by a client: the flag, and the count that ends a pause in front of a connection attempt.
+    void askFlash();
+
+    // The pause in front of the next connection attempt, behind one that failed: reconnectPause long, over at once at
+    // the stop and at a flash asked since the last one was served or ended such a pause - so a request that waits for
+    // a target that is away ends one pause, not every one.
+    void pauseBeforeReconnect(std::stop_token const& stoken);
 
     // The flash gate's look at the target's health before it waits for the flash (reader::FlashGate::HealthLook): a
     // parked chip is reset, a stalled or locked-up one recovered; true: so it was, the read gives up.
@@ -235,6 +347,50 @@ private:
 
     // a host / probe set meanwhile (setConnection) applies from this connection on; ReaderOptions::beforeConnect runs
     void takePendingConnection();
+
+    // What is known of the probe this connection is on, for the window and the status (probeInUse()): as the transport
+    // tells it (inUse()) - once connected, and again behind each look at the connection -, else its serial number and
+    // the way it was asked for.
+    void noteProbe(TransportT& jlink);
+
+    // What the next connection is made with: the host, the probe, and what a transport takes beyond them.
+    typename TransportT::Connection connection(std::stop_token const& stoken);
+
+    // The place a probe that reads RTT itself keeps for this printer, closed for good (RttClose::place): on the
+    // connection `jlink` before the printer's own flash or reset, or (none) on one of its own when the printer stops
+    // in a reset's pause - the probe would read for it when the pause is over. Nothing for any other transport.
+    void closePlace(TransportT*            jlink,
+                    std::stop_token const& stoken);
+
+    // Whether such a probe may hold what it read for this printer behind the pause of a reset the firmware announced
+    // (the printer is back to flash or reset the target, not to read; TransportT::placePaused).
+    bool placePaused() const;
+
+    // That taken, before the printer's own flash or reset: a session on `jlink` that reads the place up and closes
+    // it - what the probe read of the boot behind the announced reset is logged in front of the reset, and that boot
+    // is a read one for the count of boots. The announced-reset block is left alone: the boot is not asked to wait
+    // for anybody, it is about to be replaced. Not with the strings of another image (the decode gate): what the place
+    // holds is that image's log then, and the place is forgotten (forgetPlace). Whatever fails here is said and does
+    // not hold the flash or reset up.
+    void takePaused(TransportT&            jlink,
+                    std::stop_token const& stoken);
+
+    // The place a probe keeps for this printer - the one it had on an earlier connection, and one a printer before it
+    // left in the place file - is no place of this printer's any more: what it holds behind the last byte handed out is
+    // another image's log, or an ended boot's the printer replaced with its own download. The next session begins at a
+    // new place (TransportT::forgetPlace); the probe drops the old one once it expires. Nothing for any other
+    // transport.
+    void forgetPlace();
+
+    // The printer's own reset replaced the boot (the one behind its download of a flash image too): a transport that
+    // keeps a place in a probe's stream is told (TransportT::bootReplaced) - the next session's boot is the printer's
+    // own.
+    void bootReplaced();
+
+    // What a connection's Welcome told of the probe's freeings of a stuck target (FreeingsOf), said - and a freeing
+    // that reset the chip handed to the boot count as what lost the target's RAM (reader::BootCount). Behind the
+    // transport's construction and behind a connection that failed in it: before the next look at the boot count.
+    void takeFreeings();
 
     // A pending flash or reset, served; true: the target was replaced or reset, a new connection follows. A request
     // is taken while it runs: it can only be withdrawn before or between attempts.
@@ -259,10 +415,11 @@ private:
         recovered,   // a health recovery: the next session waits for the new boot's block
     };
 
-    // What lives for one session (JLinkRttReaderImpl.hpp): the RTT source, the log channels and their decoder, the
+    // What lives for one session (RttReaderImpl.hpp): the RTT source, the log channels and their decoder, the
     // read chunks, the announced-reset block, the loop's clocks. Built when the session opens, gone when it ends.
     struct LogChannel;
     class Session;
+    struct OtherLog;
 
     // One session: the catalog, the session-start callback (the firmware check, before any RTT read: the target keeps
     // its lines in its rings meanwhile), the decode gate, the announced-reset block armed, then the read loop until
@@ -270,7 +427,8 @@ private:
     std::optional<std::chrono::milliseconds> runSession(TransportT&            jlink,
                                                         std::stop_token const& stoken);
 
-    void runSessionStart(TransportT& jlink);
+    void runSessionStart(TransportT&                        jlink,
+                         uc_log::printer::LeaveCheck const& leave);
 
     // The decode gate: no RTT read while the strings would be the wrong ones (the target runs another image than
     // the files describe). Nothing is read, so nothing is lost: the target keeps its lines in its rings (and counts
@@ -294,14 +452,38 @@ private:
     // its numbers, as an error where the new boot's first bytes may have been overwritten unread.
     void sayLanded(uc_log::printer::LandedReadOffset const& landed) const;
 
+    // Everything given to the log until now in its file (ReaderSink::writeAll).
+    std::optional<uc_log::printer::WrittenLog> writeAll() const;
+
+    // Before the first connection: what a killed printer left in this one's log directory (the transport's
+    // replayKilled), written into this one's log.
+    void replayKilled();
+
+    // On the first connection: the boots are counted from the one the printer before this one read last (the transport's
+    // readBefore).
+    void countOnFromBefore(TransportT& jlink);
+
+    // The place the printer before left stands in a session of another image: the rest of that session, read with that
+    // image's strings. True: it was (the next connection begins behind it). Once.
+    bool takeOtherImage(TransportT&            jlink,
+                        std::stop_token const& stoken);
+
     static std::string unfinishedText(std::size_t      bytes,
                                       std::string_view what);
+    // " (N bytes of an unfinished line kept: ...)" for a session end that hands them to the next (keepUnfinished)
+    static std::string keptText(std::size_t bytes);
+    // What a reset's end of the session does with `unfinished` bytes: dropped as `cut` (" (N bytes <cut> dropped)"),
+    // or - where the drain did not read the rings to their end (RttSource::drainLeftSome) - kept for the next session.
+    static std::string resetCutText(Session&         s,
+                                    std::size_t      unfinished,
+                                    std::string_view cut);
 
     // The firmware's announced reset (Kvasir_SDK Runtime/AnnouncedReset.hpp, reader::AnnouncedResets): a pending
     // request is answered - drain the last lines, stop RTT, clear the control block's id (a reboot into a boot ROM keeps
     // RAM), ack as the last access; the probe then stays away.
     std::optional<SessionEnd> pollAnnouncedReset(Session& s,
-                                                 bool     haltedRecently);
+                                                 bool     haltedRecently,
+                                                 bool     busy);
 
     void serviceDuplex(Session&                              s,
                        std::span<std::span<std::byte> const> passed);
@@ -341,8 +523,10 @@ private:
     std::string   host;   // connectionMutex's pendingConnection replaces it on the reader thread
     std::string   device;
     std::uint32_t speed;
-    std::string   probe;        // as host
-    std::string   scriptFile;   // ReaderConnection's, for every connection
+    std::string   probe;          // as host
+    std::string   scriptFile;     // ReaderConnection's, for every connection
+    std::string   debugKeyFile;   // as scriptFile
+    bool          kvasirOnUsb;    // as host
 
     uc_log::printer::ReaderSink          sink_;
     uc_log::printer::ImageSource const   imageSource;
@@ -354,6 +538,7 @@ private:
     std::atomic<bool>                 targetResetFlag;
     std::atomic<bool>                 jlinkResetFlag;
     std::atomic<bool>                 flashFlag;
+    std::atomic<unsigned>             flashesAsked_{};   // requests for one (its retries are none)
     std::mutex                        connectionMutex;
     std::optional<ConnectionSettings> pendingConnection;   // connectionMutex
 
@@ -395,28 +580,61 @@ private:
     Outcome                    resetOutcome_;   // serial: requests covered
     std::atomic<std::uint64_t> resetRequests_{0};
     std::atomic<unsigned>      flashAttempt{};
+    unsigned                   flashesSeen_{};   // the reader's thread: of flashesAsked_
     std::atomic<bool>          flashing_{false};
     std::atomic<std::uint64_t> sessionCount_{0};
-    std::atomic<std::uint32_t> probeSerial_{0};
-    std::atomic<bool>          pausedForReset_{false};
+    // the last session (by sessionCount_) that began on a running control block: the log came back with it
+    std::atomic<std::uint64_t>                 runningSession_{0};
+    mutable std::mutex                         probeInUseMutex_;
+    std::optional<uc_log::printer::ProbeInUse> probeInUse_;   // probeInUseMutex_
+    std::atomic<bool>                          pausedForReset_{false};
 
     // What one session leaves to the next (reader thread): whether to wait for the new boot's control block, and
-    // the unfinished bytes of each log channel (by up ring) of a session that died by an exception, with its RTT
-    // epoch - the next session continues them if the target has not booted since.
+    // what each log channel (by up ring) holds of an unfinished record, of a session that died by an exception or ended at a
+    // reset the target did before the printer answered, with its RTT epoch and why it ended - the next session
+    // continues them if the target has not booted since.
     struct Handover {
         bool awaitBlock{};
         // the RTT epoch of the boot the last session read: after a reset the next one waits for a block of another
         // epoch - the old boot's block stays in RAM while the boot ROM runs
-        std::optional<std::uint32_t>                    endedEpoch;
-        std::map<std::uint32_t, std::vector<std::byte>> carry;
-        std::optional<std::uint32_t>                    carryEpoch;
+        std::optional<std::uint32_t>                         endedEpoch;
+        std::map<std::uint32_t, uc_log::printer::Unfinished> carry;
+        std::optional<std::uint32_t>                         carryEpoch;
+        std::string_view carryCause;   // "the session before ended {}"
     } handover_;
+
+    // the up rings that were full as the session's RTT source was opened (reader/FullRings.hpp; reader thread)
+    std::vector<std::uint32_t> fullRings_;
+
+    // the resets told by the core's flag, for a source that reads their boots later (reader thread)
+    uc_log::printer::reader::ToldResets toldResets_;
+
+    // where a probe that reads RTT itself goes on for this printer with the next connection (reader thread); kept
+    // in ReaderOptions::placeFile as far as the log file has it
+    using PumpResume = typename uc_log::printer::PumpResumeOf<TransportT>::type;
+
+    static PumpResume pumpResumeFor(uc_log::printer::ReaderOptions const& options,
+                                    std::string const&                    target) {
+        PumpResume resume{};
+        if constexpr(requires { resume.keepIn(options.placeFile, target); }) {
+            if(!options.placeFile.empty()) { resume.keepIn(options.placeFile, target); }
+        }
+        return resume;
+    }
+
+    PumpResume pumpResume_{pumpResumeFor(readerOptions, device)};
+
+    // the probe's freeings of a stuck target this printer has heard of (reader thread; Connection::freeings)
+    typename uc_log::printer::FreeingsOf<TransportT>::type freeings_{};
 
     // park, lockup and stall checks; declared before `thread`
     Health                     health_;
     std::atomic<std::uint64_t> rttBytes_{0};
     int                        silentConnections_{};   // reader thread
+    bool                       countsOn_{};            // reader thread: countOnFromBefore was asked
     bool                       resetPinOnce_{};   // reader thread: the next reset by the reset line
+    bool
+      resetByLine_{};   // reader thread: this connection's resetTarget() is one by the reset line
     std::atomic<bool>
          resetLineRequested_{};   // resetAndWait(line): the next resetTargetNow by the line
     bool offProbeOnce_{};         // reader thread: pause before the next connect
@@ -431,20 +649,27 @@ private:
 
 public:
     /// Configured once: the reader thread starts in the constructor (a setter after it could race the first session).
-    BasicJLinkRttReader(uc_log::printer::ReaderConnection connection,
-                        uc_log::printer::ReaderSink       sink,
-                        uc_log::printer::ImageSource      image,
-                        uc_log::printer::ReaderOptions    options      = {},
-                        uc_log::printer::DuplexBridge     duplexBridge = {});
+    BasicRttReader(uc_log::printer::ReaderConnection connection,
+                   uc_log::printer::ReaderSink       sink,
+                   uc_log::printer::ImageSource      image,
+                   uc_log::printer::ReaderOptions    options      = {},
+                   uc_log::printer::DuplexBridge     duplexBridge = {});
 
-    ~BasicJLinkRttReader() override;
+    ~BasicRttReader() override;
 
-    BasicJLinkRttReader(BasicJLinkRttReader const&)            = delete;
-    BasicJLinkRttReader& operator=(BasicJLinkRttReader const&) = delete;
+    BasicRttReader(BasicRttReader const&)            = delete;
+    BasicRttReader& operator=(BasicRttReader const&) = delete;
 
     Status getStatus() const;
 
     LinkStatus linkStatus() const override;
+
+    /// A transport with a wait of its own (a debug probe that looks at the value itself): a wait is its.
+    bool waitsByItself() const override {
+        return requires(TransportT& transport, uc_log::printer::target_op::Wait const& wait) {
+            transport.wait(wait);
+        };
+    }
 
     void resetJLink() override;
 
@@ -454,11 +679,11 @@ public:
     TargetResult accessTarget(std::span<TargetOp const> ops,
                               std::chrono::milliseconds timeout) override;
 
-    /// bytes of log read from the target's rings since the printer started
-    std::uint64_t rttBytes() const;
+    std::uint64_t rttBytes() const override;
 
-    /// the serial number of the probe of the last session (0 before the first)
-    std::uint32_t probeSerial() const;
+    std::optional<uc_log::printer::ProbeInUse> probeInUse() const override;
+
+    std::string_view toolName() const override { return TransportT::toolName; }
 
     std::uint64_t sessionCount() const override;
 
@@ -469,13 +694,27 @@ public:
     std::expected<void,
                   std::string>
     flashAndWait(std::chrono::milliseconds    timeout,
-                 std::function<bool()> const& cancelled = {});
+                 std::function<bool()> const& cancelled) override;
+
+    /// The same with nobody who gives up early.
+    std::expected<void,
+                  std::string>
+    flashAndWait(std::chrono::milliseconds timeout) {
+        return flashAndWait(timeout, {});
+    }
 
     std::expected<void,
                   std::string>
     resetAndWait(std::chrono::milliseconds    timeout,
-                 std::function<bool()> const& cancelled = {},
-                 bool                         line      = false);
+                 std::function<bool()> const& cancelled,
+                 bool                         line) override;
+
+    /// The printer's ordinary reset, with nobody who gives up early.
+    std::expected<void,
+                  std::string>
+    resetAndWait(std::chrono::milliseconds timeout) {
+        return resetAndWait(timeout, {}, false);
+    }
 
     // Reconnect with a different host / probe.
     void setConnection(ConnectionSettings settings) override;
@@ -490,7 +729,7 @@ public:
 
     void resetTarget() override;
 
-    bool isRamImage() const;
+    bool isRamImage() const override;
 
     /// True while the probe stays off the chip for an announced reset.
     bool isPausedForReset() const;
@@ -502,7 +741,6 @@ public:
     void setNoLogTimeout(std::uint32_t seconds) override;
 };
 
-using JLinkRttReader = BasicJLinkRttReader<>;
-
-// instantiated once, in printer/ReaderJLink.cpp (the printer's core library); the members are in JLinkRttReaderImpl.hpp
-extern template struct BasicJLinkRttReader<JLink>;
+// The members are in RttReaderImpl.hpp. The printer's two readers - on the J-Link, on a Kvasir debug probe - are
+// instantiated once each (printer/ReaderJLink.cpp, ReaderProbe.cpp) and made through printer/Readers.hpp; a host
+// test instantiates the reader on its own transport.

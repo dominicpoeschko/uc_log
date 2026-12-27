@@ -144,7 +144,8 @@ if(UC_LOG_BUILD_PRINTER)
 
         find_package(Threads REQUIRED)
 
-        set(Boost_Components filesystem process asio)
+        # hash2: the SHA-256 a probe's flashing compares with the target's (host/uc_log/probe/ProbeFlash.hpp)
+        set(Boost_Components filesystem process asio hash2)
 
         set(BOOST_INCLUDE_LIBRARIES ${Boost_Components})
         find_or_fetch_package(
@@ -225,6 +226,73 @@ if(UC_LOG_BUILD_PRINTER)
             GIT_BRANCH
             main)
 
+        # mp-units: the debug probe's wire protocol sends quantities (src/uc_log/probe/Wire.hpp), and a test formats
+        # one. Hosted, without contracts (they want gsl-lite), its headers as system headers. The parent's if it has
+        # one.
+        if(NOT TARGET mp-units::mp-units)
+            set(MP_UNITS_API_CONTRACTS
+                "NONE"
+                CACHE STRING "" FORCE)
+            set(MP_UNITS_API_NATURAL_UNITS
+                OFF
+                CACHE BOOL "" FORCE)
+            set(MP_UNITS_BUILD_CXX_MODULES
+                OFF
+                CACHE BOOL "" FORCE)
+            set(MP_UNITS_BUILD_INSTALL
+                OFF
+                CACHE BOOL "" FORCE)
+            FetchContent_Declare(
+                mp-units
+                GIT_REPOSITORY https://github.com/mpusz/mp-units.git
+                GIT_TAG v2.5.0
+                GIT_SHALLOW ON
+                SOURCE_SUBDIR src
+                UPDATE_DISCONNECTED ON)
+            FetchContent_MakeAvailable(mp-units)
+            foreach(_t mp-units-core mp-units-systems)
+                if(TARGET ${_t})
+                    get_target_property(_dirs ${_t} INTERFACE_INCLUDE_DIRECTORIES)
+                    if(_dirs)
+                        target_include_directories(${_t} SYSTEM INTERFACE ${_dirs})
+                    endif()
+                endif()
+            endforeach()
+        endif()
+
+        # A Kvasir debug probe as the printer's second way to a target (host/uc_log/probe/): the wire protocol both ends
+        # compile (src/uc_log/probe/Wire.hpp, aglio with mp-units quantities) and its client. A target of its own: only
+        # what talks to a probe pays for mp-units' headers.
+        add_library(uc_log_probe INTERFACE)
+        target_link_libraries(uc_log_probe INTERFACE uc_log::host mp-units::mp-units Boost::asio Boost::hash2 fmt::fmt
+                                                     Threads::Threads)
+        target_compile_definitions(uc_log_probe INTERFACE AGLIO_USE_MP_UNITS)
+        add_library(uc_log::probe ALIAS uc_log_probe)
+
+        # A probe on USB (host/uc_log/probe/UsbPort.hpp): libusb-1.0 where pkg-config finds it, else a port that says
+        # there is none - the printer, its tests and the probe's TCP way build either way. No libusb type reaches a
+        # header: the library is this one translation unit's. 1.0.27 or later: libusb_init_context() came with it
+        # (libusb's ChangeLog, v1.0.27); an older one counts as none.
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(LIBUSB QUIET IMPORTED_TARGET libusb-1.0>=1.0.27)
+        endif()
+        if(LIBUSB_FOUND)
+            add_library(uc_log_probe_usb STATIC host/uc_log/probe/UsbLibusb.cpp)
+            target_link_libraries(uc_log_probe_usb PRIVATE PkgConfig::LIBUSB)
+        else()
+            message(
+                STATUS
+                    "uc_log: libusb-1.0 (1.0.27 or later) not found - a Kvasir probe is reached over the network only")
+            add_library(uc_log_probe_usb STATIC host/uc_log/probe/UsbAbsent.cpp)
+        endif()
+        target_link_libraries(uc_log_probe_usb PUBLIC uc_log::host fmt::fmt)
+        target_add_default_build_options(uc_log_probe_usb PRIVATE)
+        # machine code, not LTO bitcode: a program that links it without LTO (a host test of another tree, built without
+        # the linker's LLVM plugin) takes it all the same; a transfer a call costs nothing LTO would win
+        target_compile_options(uc_log_probe_usb PRIVATE -fno-lto)
+        target_link_libraries(uc_log_probe INTERFACE uc_log_probe_usb)
+
         add_subdirectory(jlink)
 
         # ASan in the fetched libraries (rtxui, fmt, boost) and the fake J-Link DLL too: cmake_helpers' sanitizer flags
@@ -272,9 +340,15 @@ if(UC_LOG_BUILD_PRINTER)
                    atomic
                    ${Boost_Components}
                    enchantum::enchantum
-            PRIVATE cxxopts::cxxopts)
+            PRIVATE cxxopts::cxxopts uc_log_probe_usb)
         target_compile_definitions(uc_log_printer_core PRIVATE CXXOPTS_NO_RTTI)
         target_add_default_build_options(uc_log_printer_core PRIVATE)
+
+        # the reader a second time, on a Kvasir debug probe's transport (host/uc_log/probe/): a library of its own, so
+        # that this one translation unit alone is compiled with mp-units
+        add_library(uc_log_printer_probe STATIC host/uc_log/printer/ReaderProbe.cpp)
+        target_link_libraries(uc_log_printer_probe PUBLIC uc_log_printer_core uc_log::probe)
+        target_add_default_build_options(uc_log_printer_probe PRIVATE)
 
         add_library(
             uc_log_rtxui STATIC
@@ -288,6 +362,7 @@ if(UC_LOG_BUILD_PRINTER)
             host/uc_log/printer/rtx/AppMouse.cpp
             host/uc_log/printer/rtx/AppPages.cpp
             host/uc_log/printer/rtx/AppPanels.cpp
+            host/uc_log/printer/rtx/AppProfile.cpp
             host/uc_log/printer/rtx/AppQuestions.cpp
             host/uc_log/printer/rtx/ContextMenu.cpp
             host/uc_log/printer/rtx/Dialog.cpp
@@ -301,15 +376,29 @@ if(UC_LOG_BUILD_PRINTER)
             host/uc_log/printer/rtx/Runs.cpp
             host/uc_log/printer/rtx/StatusLine.cpp
             host/uc_log/printer/rtx/TabBar.cpp)
-        target_link_libraries(uc_log_rtxui PUBLIC uc_log_printer_core rtxui)
+        # mp-units: the profile page's rate of samples (printer/ProfilePage.hpp), in AppProfile.cpp alone
+        target_link_libraries(
+            uc_log_rtxui
+            PUBLIC uc_log_printer_core rtxui
+            PRIVATE mp-units::mp-units)
         target_add_default_build_options(uc_log_rtxui PRIVATE)
         # RTXUI dynamic_casts components (a <radio> walks the component tree) and its terminal device: a component
         # compiled without RTTI has no type info for it, and the cast crashes
         target_compile_options(uc_log_rtxui PRIVATE -frtti)
 
         add_executable(uc_log_printer host/jlinkPrinter.cpp)
-        target_link_libraries(uc_log_printer PRIVATE uc_log_printer_core uc_log_rtxui)
+        target_link_libraries(uc_log_printer PRIVATE uc_log_printer_core uc_log_printer_probe uc_log_rtxui)
         target_add_default_build_options(uc_log_printer PRIVATE)
+
+        # uc_log_probe_tool: one thing done through a Kvasir debug probe and the program ends (list, status, attach,
+        # halt, go, reset, flash, verify, erase, dump, read, write; host/uc_log/probe/ProbeTool.hpp) - what a firmware
+        # tree's flash_<target>, reset and connect run when its board is on a probe and no printer serves the target.
+        # jlink's headers alone (the reader's types for a pre-reset write and a RAM image's start), not its library: it
+        # loads no J-Link DLL.
+        add_executable(uc_log_probe_tool host/probe_tool.cpp)
+        target_link_libraries(uc_log_probe_tool PRIVATE uc_log::probe)
+        target_include_directories(uc_log_probe_tool PRIVATE jlink/src)
+        target_add_default_build_options(uc_log_probe_tool PRIVATE)
 
         # the stress run's checker (host/uc_log/stress/LogStressCheck.hpp): reads what a printer wrote for a firmware
         # that logs uc_log/stress/Records.hpp - a host tool beside the printer, not a test
@@ -339,11 +428,26 @@ if(UC_LOG_BUILD_PRINTER)
     else()
         include(${cmake_helpers_SOURCE_DIR}/HostBuild.cmake)
         # The printer is built from the aglio the target is built from. Forced into the host tree: a redirection
-        # (FETCHCONTENT_SOURCE_DIR_AGLIO) the parent has dropped would otherwise stay in the host tree's cache.
-        configure_host_build(uc_log_printer FORWARD_VARS FETCHCONTENT_SOURCE_DIR_AGLIO)
+        # (FETCHCONTENT_SOURCE_DIR_AGLIO) the parent has dropped would otherwise stay in the host tree's cache. Where
+        # firmware trees share the printer, these are all it gets and what decides which trees share one: everything
+        # that changes the program and that a firmware tree may set belongs here. Not the folders of mp-units, enchantum
+        # and glaze: the printer uses them too, but fetches the same versions itself.
+        configure_host_build(
+            uc_log_printer
+            uc_log_probe_tool
+            FORWARD_VARS
+            CMAKE_BUILD_TYPE
+            FETCHCONTENT_SOURCE_DIR_AGLIO
+            FETCHCONTENT_SOURCE_DIR_CMAKE_HELPERS
+            USE_FORCE_FETCH
+            USE_GIT_BRANCH
+            USE_GIT_TAG)
         # configure_host_build() makes a plain custom target, which is excluded from ALL. No firmware target drags the
         # printer in any more, so put it in ALL here to keep a bare `cmake --build .` building the tool.
         set_property(TARGET uc_log_printer PROPERTY EXCLUDE_FROM_ALL FALSE)
+        # Both are builds in the one host tree, and two at a time corrupt it: the small one first. uc_log_probe_tool
+        # stays out of ALL - what needs it (a probe tree's flash_<target>, reset, connect) depends on it.
+        add_dependencies(uc_log_printer uc_log_probe_tool)
     endif()
 
 endif() # UC_LOG_BUILD_PRINTER

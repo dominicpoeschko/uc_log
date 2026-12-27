@@ -30,6 +30,7 @@ std::size_t App::panelLines() const {
     case Tab::debugger:
     case Tab::health:
     case Tab::inspect:
+    case Tab::profile:
     case Tab::metrics:   // a page: it scrolls itself
     case Tab::logs:      return 0;
     }
@@ -140,7 +141,8 @@ void App::showTextPanel() {
     case Tab::debugger:
     case Tab::metrics:
     case Tab::health:
-    case Tab::inspect:  break;
+    case Tab::inspect:
+    case Tab::profile:  break;
     }
     auto const total = panelLines();
     auto const w     = shown.place(IndexLines{total}, body);
@@ -176,7 +178,7 @@ void App::openPanel(Tab kind) {
     }
     auto& pv = panelViews_[static_cast<std::size_t>(kind)];
     if(kind == Tab::details || kind == Tab::help || kind == Tab::settings || kind == Tab::debugger
-       || kind == Tab::health || kind == Tab::inspect)
+       || kind == Tab::health || kind == Tab::inspect || kind == Tab::profile)
     {
         pv = LogViewport{};
         pv.home(IndexLines{1});   // from the top

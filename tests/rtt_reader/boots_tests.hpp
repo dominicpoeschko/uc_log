@@ -4,8 +4,14 @@
 // (one binary for every rtt_reader case); the fake J-Link and the shared pieces: support/FakeJLink.hpp.
 #include "support/Check.hpp"
 #include "support/FakeJLink.hpp"
+#include "uc_log/printer/RttBlockInfo.hpp"
+#include "uc_log/printer/RunningImage.hpp"
+#include "uc_log/printer/reader/EndedBoot.hpp"
 
 #include <array>
+#include <chrono>
+#include <cstdint>
+#include <optional>
 
 namespace uc_log_test_rtt_reader::boots {
 
@@ -405,11 +411,379 @@ inline void landedReadOffsetSaid() {
     r.reset();
 }
 
+// A boot that ended right behind the look in front of a session: its last line written after the connection before
+// had read the rings, then a reset (a watchdog's, a panic's reboot). The session that opens on its block sees the
+// reset at once and ends - what the ended boot wrote last is still in its rings, and is read first, as a pass that sees
+// a reset does. Ended without it, the next session met the new boot's block (its offsets back at 0): the line was gone
+//
+inline void tailBehindTheLookRead() {
+    Scenario                          s;
+    auto&                             shared   = s.shared;
+    constexpr std::uint32_t           block    = FakeTransport::Shared::ramBase;
+    constexpr std::uint32_t           ringSize = 256;
+    constexpr std::uint32_t           desc0    = block + 24;
+    constexpr std::uint32_t           ring0    = block + 0x100;
+    static constexpr std::uint32_t    epochAt  = block + 0xF0;
+    auto const                        frame    = makeFrame(0);
+    auto const                        fs       = static_cast<std::uint32_t>(frame.size());
+    constexpr std::array<RingSpec, 1> ring{
+      RingSpec{.buffer = ring0, .size = ringSize}
+    };
+    RamTarget target{shared, 0x100 + ringSize, ring};
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        shared.ramReadDelay = 0ms;
+        shared.putRam(epochAt, 20);
+        std::ranges::copy(frame, shared.ram.begin() + 0x100);
+        shared.putRam(desc0 + 12, fs);   // the boot's first line
+        shared.putRam(desc0 + 16, 0);
+        shared.connected = false;
+    }
+    std::atomic<unsigned> starts{};
+    Collected             said;
+    auto                  r = makeReader(
+      said,
+      {
+        .block       = []() { return uc_log::printer::RttBlockInfo{block, 1}; },
+        .catalogText = "hello direct",
+        .image
+        = {.rttEpoch = []() { return std::optional<std::uint32_t>{epochAt}; },
+                             .onSessionStart =
+             [&](uc_log::printer::DirectMemoryRead const&, uc_log::printer::LeaveCheck const&) {
+                 auto const                         n = ++starts;
+                 std::scoped_lock<std::mutex> const lock{shared.mutex};
+                 if(n == 2) {
+                     // behind the look: the boot's last line, then its reboot (the boot ROM runs: the block
+                     // and the epoch in RAM are still the ended boot's)
+                     std::ranges::copy(frame, shared.ram.begin() + 0x100 + fs);
+                     shared.putRam(desc0 + 12, 2 * fs);
+                     shared.coreWasReset = true;
+                 } else if(n == 3) {
+                     // the new boot's block: initialised anew, nothing logged yet
+                     shared.putRam(desc0 + 12, 0);
+                     shared.putRam(desc0 + 16, 0);
+                     shared.putRam(epochAt, 22);
+                 }
+             }}
+    });
+    auto const lines = [&] {
+        std::scoped_lock<std::mutex> const lock{said.mutex};
+        return std::ranges::count_if(said.entries, [](auto const& e) {
+            return e.find("hello direct") != std::string::npos;
+        });
+    };
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        shared.connected = true;
+    }
+    CHECK(waitFor([&]() { return lines() == 1; }, 4000ms), "tail: the boot's first line");
+    // the connection lost: the next session's start is where the boot ends
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        shared.connected = false;
+    }
+    Clock::sleep_for(300ms);
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        shared.connected = true;
+    }
+    CHECK(waitFor([&]() { return starts.load() >= 3; }, 6000ms),
+          "tail: a session behind the reset");
+    CHECK(said.anyMessageContains("was reset while this RTT session began"),
+          "tail: the reset seen as the session began");
+    CHECK(waitFor([&]() { return lines() == 2; }, 3000ms),
+          "tail: the ended boot's last line read before the session ended");
+    if(lines() != 2) { said.dump(); }
+    r.reset();
+}
+
+// The core's reset flag taken by a pass when the boot behind the reset is complete already: its block, its epoch, its
+// first lines read. The session ends for the reset, and the wait behind it looks for a block of another epoch - which
+// never comes, that boot runs on. The log stayed quiet for good. What the image writes is the sign: only a boot that
+// runs moves a write offset.
+inline void resetSeenBehindItsBoot() {
+    Scenario                       s;
+    auto&                          shared  = s.shared;
+    static constexpr std::uint32_t epochAt = FakeTransport::Shared::ramBase + 0xF0;
+    RamTarget                      target{shared, 0x100 + 1024, oneKiBRing};
+    auto const                     frame = makeFrame(0);
+    auto const                     line  = [&] {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        target.rtt.produce(0, frame);
+    };
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        shared.ramReadDelay = 0ms;
+        shared.putRam(epochAt, 20);
+        target.rtt.produce(0, frame);
+    }
+    Collected said;
+    auto      r
+      = makeReader(said,
+                   {.block = []() { return uc_log::printer::RttBlockInfo{RamTarget::block, 1}; },
+                    .catalogText = "hello direct",
+                    .image = {.rttEpoch = []() { return std::optional<std::uint32_t>{epochAt}; }}});
+    auto const lines = [&] {
+        std::scoped_lock<std::mutex> const lock{said.mutex};
+        return std::ranges::count_if(said.entries,
+                                     [](auto const& e) { return e.contains("hello direct"); });
+    };
+    CHECK(waitFor([&]() { return lines() == 1; }, 4000ms), "late flag: the boot's first line");
+    shared.coreWasReset = true;
+    CHECK(waitFor([&]() { return said.anyMessageContains("waiting for the RTT control block"); },
+                  4000ms),
+          "late flag: the session ends, a new boot is waited for");
+    Clock::sleep_for(2000ms);
+    CHECK(lines() == 1, "late flag: nothing was written meanwhile");
+    line();
+    CHECK(waitFor([&]() { return lines() == 2; }, 4000ms),
+          "late flag: the image writes in the same boot - the log goes on");
+    if(lines() != 2) { said.dump(); }
+    line();
+    CHECK(waitFor([&]() { return lines() == 3; }, 4000ms), "late flag: and stays on");
+    r.reset();
+}
+
+// The same for an image that writes nothing just now: the vector table the core uses says that it runs - a reset clears
+// VTOR, and the image's start sets it again. A core that uses no table (its boot ROM runs) or another image's holds the
+// session back, however long: the block in RAM is the old boot's.
+inline void quietBootThatRuns() {
+    Scenario                       s;
+    auto&                          shared  = s.shared;
+    static constexpr std::uint32_t epochAt = FakeTransport::Shared::ramBase + 0xF0;
+    static constexpr std::uint32_t tableAt = 0x1000'0000;
+    RamTarget                      target{shared, 0x100 + 1024, oneKiBRing};
+    auto const                     frame = makeFrame(0);
+    auto const                     uses  = [&](std::uint32_t vtor) {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        shared.vtor = vtor;
+    };
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        shared.ramReadDelay = 0ms;
+        shared.vtor         = tableAt;
+        shared.putRam(epochAt, 20);
+        target.rtt.produce(0, frame);
+    }
+    Collected said;
+    auto      r = makeReader(
+      said,
+      {
+        .block       = []() { return uc_log::printer::RttBlockInfo{RamTarget::block, 1}; },
+        .catalogText = "hello direct",
+        .image
+        = {.rttEpoch = []() { return std::optional<std::uint32_t>{epochAt}; },
+                             .vectorTables
+           = []() { return std::optional{uc_log::printer::VectorTables{.boot = tableAt}}; }}
+    });
+    CHECK(waitFor([&]() { return said.anyEntryContains("hello direct"); }, 4000ms),
+          "quiet boot: the boot's line");
+    auto sessions       = r->sessionCount();
+    shared.coreWasReset = true;
+    CHECK(waitFor([&]() { return r->sessionCount() > sessions; }, 4000ms),
+          "quiet boot: its table in use, its epoch the one read - the wait ends");
+    CHECK(said.anyMessageContains("runs on in the boot the log is in"), "quiet boot: and is said");
+    // the core in its boot ROM, then in another image: the old block starts no session
+    sessions = r->sessionCount();
+    uses(0);
+    shared.coreWasReset = true;
+    Clock::sleep_for(5000ms);
+    CHECK(r->sessionCount() == sessions, "quiet boot: no table in use - no session");
+    uses(0x1000'8000);
+    Clock::sleep_for(5000ms);
+    CHECK(r->sessionCount() == sessions, "quiet boot: another image's table - no session");
+    // the image boots: its table is set a moment before its epoch moves on
+    uses(tableAt);
+    Clock::sleep_for(300ms);
+    CHECK(r->sessionCount() == sessions, "quiet boot: a table just set is no boot that runs yet");
+    {
+        std::scoped_lock<std::mutex> const lock{shared.mutex};
+        target.rtt.reinit(epochAt);
+    }
+    CHECK(waitFor([&]() { return r->sessionCount() > sessions; }, 4000ms),
+          "quiet boot: the new epoch's block starts one");
+    if(r->sessionCount() == sessions) { said.dump(); }
+    r.reset();
+}
+
+// The same for an image that logged its ring full while the reader connected: nobody reads in the wait, so no write offset
+// moves any more, however much it logs (LossPolicy::Silent, Counted). Its vector table says that it runs - also one at
+// address 0, where VTOR reads the same out of a reset.
+inline void fullRingInTheWait() {
+    static constexpr std::uint32_t epochAt = FakeTransport::Shared::ramBase + 0xF0;
+    for(std::uint32_t const tableAt : {0x1000'0000U, 0U}) {
+        Scenario   s;
+        auto&      shared = s.shared;
+        RamTarget  target{shared, 0x100 + 1024, oneKiBRing};
+        auto const frame = makeFrame(0);
+        {
+            std::scoped_lock<std::mutex> const lock{shared.mutex};
+            shared.ramReadDelay = 0ms;
+            shared.vtor         = tableAt;
+            shared.putRam(epochAt, 20);
+            target.rtt.produce(0, frame);
+        }
+        Collected said;
+        auto      r = makeReader(
+          said,
+          {
+            .block       = []() { return uc_log::printer::RttBlockInfo{RamTarget::block, 1}; },
+            .catalogText = "hello direct",
+            .image       = {.rttEpoch =
+                              [&]() {
+                            if(shared.constructions > 1) {   // the reader connects behind the reset
+                                std::scoped_lock<std::mutex> const lock{shared.mutex};
+                                target.rtt.fillWith(0, frame);
+                            }
+                            return std::optional<std::uint32_t>{epochAt};
+                              }, .vectorTables =
+                              [tableAt]() {
+                            return std::optional{uc_log::printer::VectorTables{.boot = tableAt}};
+                              }}
+        });
+        CHECK(waitFor([&]() { return said.anyEntryContains("hello direct"); }, 4000ms),
+              "full ring in the wait: the boot's first line");
+        auto const sessions = r->sessionCount();
+        shared.coreWasReset = true;
+        bool const goesOn   = waitFor([&]() { return r->sessionCount() > sessions; }, 60'000ms);
+        CHECKF(goesOn,
+               "full ring in the wait: the log goes on (vector table at %#010x)",
+               static_cast<unsigned>(tableAt));
+        if(!goesOn) { said.dump(); }
+        r.reset();
+    }
+}
+
+// The signs a wait goes by, look by look (reader/EndedBoot.hpp).
+inline void endedBootSigns() {
+    static constexpr std::uint32_t epochAt = FakeTransport::Shared::ramBase + 0xF0;
+    static constexpr std::uint32_t tableAt = 0x1000'0000;
+    static constexpr auto          aMoment = 50ms;
+
+    struct Wait {
+        Scenario                                     s{};
+        RamTarget                                    target{s.shared, 0x100 + 1024, oneKiBRing};
+        FakeTransport                                jlink{"fake",
+                                                           4000,
+                                                           FakeTransport::Connection{},
+                                                           [](std::string_view) {},
+                                                           [](std::string_view) {}};
+        uc_log::printer::reader::EndedBoot           ended{};
+        std::optional<uc_log::printer::VectorTables> vectors{
+          uc_log::printer::VectorTables{.boot = tableAt}};
+
+        explicit Wait(std::optional<std::uint32_t> vtor,
+                      std::uint32_t                epoch = 20) {
+            std::scoped_lock<std::mutex> const lock{s.shared.mutex};
+            s.shared.ramReadDelay = 0ms;
+            s.shared.vtor         = vtor;
+            s.shared.putRam(epochAt, epoch);
+        }
+
+        void line() {
+            std::scoped_lock<std::mutex> const lock{s.shared.mutex};
+            target.rtt.produce(0, makeFrame(0));
+        }
+
+        // one look, the epoch read as `epoch` in front of it
+        bool look(std::uint32_t epoch = 20) {
+            return ended.runs(jlink,
+                              uc_log::printer::RttBlockInfo{RamTarget::block, 1},
+                              epochAt,
+                              epoch,
+                              vectors);
+        }
+
+        // how long looks every 10 ms take to end the wait; nullopt: they do not
+        std::optional<std::chrono::milliseconds> endsAfter() {
+            auto const begin = Clock::now();
+            while(Clock::now() < begin + 5s) {
+                if(look()) {
+                    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()
+                                                                                 - begin);
+                }
+                Clock::sleep_for(10ms);
+            }
+            return std::nullopt;
+        }
+
+        bool endsAfterTheTableStood() {
+            auto const after = endsAfter();
+            return after && *after >= uc_log::printer::reader::EndedBoot::runsFor
+                && *after < uc_log::printer::reader::EndedBoot::runsFor + aMoment;
+        }
+    };
+
+    {
+        Wait w{std::nullopt};
+        CHECK(!w.look(), "a write offset: one look alone tells nothing");
+        w.line();
+        CHECK(w.look(), "a write offset that moved: the boot runs");
+        CHECK(!w.look(), "and stands: nothing new");
+        w.line();
+        {
+            // the boot behind it is through its init since the epoch was read: the offsets are its own
+            std::scoped_lock<std::mutex> const lock{w.s.shared.mutex};
+            w.s.shared.putRam(epochAt, 22);
+        }
+        CHECK(!w.look(), "a write offset that moved with the epoch: another boot's");
+    }
+    {
+        Wait w{tableAt, 21};
+        CHECK(!w.look(21), "an odd epoch: a boot in its init");
+        w.line();
+        CHECK(!w.look(21), "whatever its write offsets do");
+        Clock::sleep_for(2s);
+        CHECK(!w.look(21), "or its vector table");
+    }
+    CHECK(Wait{tableAt}.endsAfterTheTableStood(), "the image's vector table for a second");
+    CHECK(Wait{FakeTransport::Shared::ramBase + 0x400}.endsAfterTheTableStood(),
+          "a table in RAM too: the image's copy");
+    CHECK(!Wait{0x1000'8000U}.endsAfter(), "another image's: never");
+    CHECK(!Wait{0U}.endsAfter(), "none (a boot ROM runs): never");
+    {
+        Wait w{0U};
+        w.vectors = uc_log::printer::VectorTables{.boot = 0};
+        CHECK(w.endsAfterTheTableStood(),
+              "the image's table is at 0: a core out of its reset is in it");
+    }
+    {
+        Wait w{tableAt};
+        w.vectors.reset();
+        CHECK(!w.endsAfter(), "a map without the table's symbol: the table says nothing");
+    }
+    // a core that stands still runs no image, whichever table it has: a fault in the boot's start, in front of its epoch
+    for(std::uint32_t const table : {tableAt, 0U}) {
+        for(bool const lockup : {false, true}) {
+            Wait  w{table};
+            auto& stands = lockup ? w.s.shared.lockup : w.s.shared.halted;
+            w.vectors    = uc_log::printer::VectorTables{.boot = table};
+            stands       = true;
+            CHECK(!w.endsAfter(),
+                  lockup ? "a core in lockup runs no image" : "a halted core runs no image");
+            stands = false;
+            CHECK(w.endsAfterTheTableStood(), "going on, it does");
+        }
+        Wait w{table};
+        w.vectors = uc_log::printer::VectorTables{.boot = table};
+        CHECK(!w.look(), "a second begins");
+        Clock::sleep_for(900ms);
+        w.s.shared.coreWasReset = true;
+        CHECK(!w.look(), "a reset in it");
+        CHECK(w.endsAfterTheTableStood(), "begins it anew");
+    }
+}
+
 // the cases in their order (rtt_reader_tests.cpp runs every file's table; CMakeLists.txt CASES lists them)
 inline constexpr std::array cases{
-  uc_log::test::Case{         "unreadBoots",          unreadBoots},
-  uc_log::test::Case{"tornTailAcrossReboot", tornTailAcrossReboot},
-  uc_log::test::Case{"landedReadOffsetSaid", landedReadOffsetSaid},
+  uc_log::test::Case{           "unreadBoots",            unreadBoots},
+  uc_log::test::Case{  "tornTailAcrossReboot",   tornTailAcrossReboot},
+  uc_log::test::Case{  "landedReadOffsetSaid",   landedReadOffsetSaid},
+  uc_log::test::Case{ "tailBehindTheLookRead",  tailBehindTheLookRead},
+  uc_log::test::Case{"resetSeenBehindItsBoot", resetSeenBehindItsBoot},
+  uc_log::test::Case{     "quietBootThatRuns",      quietBootThatRuns},
+  uc_log::test::Case{     "fullRingInTheWait",      fullRingInTheWait},
+  uc_log::test::Case{        "endedBootSigns",         endedBootSigns},
 };
 
 }   // namespace uc_log_test_rtt_reader::boots

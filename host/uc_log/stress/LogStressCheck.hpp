@@ -16,6 +16,10 @@
 //   printer         a status message that means bytes were lost or misread on the way (resync, corrupted
 //                   data, host overflow, bad format, ...); the target's own loss announcements are not
 //
+// Not an anomaly: a hole the printer said - "the printer before this one ended without writing N bytes" (a printer that
+// was killed, with more than its journal could hold) - one a channel for each such message, of no more records than fit
+// into those bytes.
+//
 // Feed it rows in the order the printer wrote them (one .rttlog after the other) and the status lines.
 
 #include "uc_log/printer/LostRecordLine.hpp"
@@ -32,8 +36,10 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #ifdef __clang__
@@ -145,14 +151,16 @@ public:
         ++rows_;
         if(r.module == "uc_log") {
             // the printer's own row: boots that logged and were replaced unread (printer/BootLedger.hpp)
-            if(auto const n = unreadBootCount(r.message)) {
-                pendingUnreadBoots_ += *n;
+            // - once, however many printers said them: one that is killed behind saying it leaves it to the next
+            if(auto const boots = unreadBoots(r.message)) {
+                for(auto n = boots->first; n != boots->second;) { pendingUnreadBoots_.insert(++n); }
                 return;
             }
-            // the printer's own download wrote over the target's RAM: the next boot number continues nothing
+            // the count starts again (printer/BootRows.hpp: a download, a RAM the boot found lost): the next boot
+            // number continues nothing
             if(r.message.contains("the boot count starts again")) {
                 lastBootLine_.reset();
-                pendingUnreadBoots_ = 0;
+                pendingUnreadBoots_.clear();
                 return;
             }
             if(auto const n = printer::lostRecordNumber(r.message)) {
@@ -169,6 +177,11 @@ public:
             return;
         }
         if(fields.size() >= 5 && fields[1] == "TOTAL") {
+            // A lost-record row belongs to the next record on its channel, and a TOTAL line is one: on producer 0's
+            // ring it is the next record when that producer's last records were the lost ones. Held for the BOOT
+            // line, the loss reached the books after this boot's check: an accounting failure with exactly the
+            // records the row right before TOTAL|0 announced.
+            settleAnnounced(r.channel);
             total(fields);
             return;
         }
@@ -178,10 +191,7 @@ public:
         }   // the panic ending's own line (128: KVASIR_PANIC)
         if(fields.size() >= 4 && fields[1] == "SYNC") {
             // the record each ring writes after its producers stopped: it carries that ring's last announcement
-            if(number<std::uint32_t>(fields[3])) {
-                channels_[{epoch_, r.channel}].announced += pendingAnnounced_[r.channel];
-                pendingAnnounced_[r.channel] = 0;
-            }
+            if(number<std::uint32_t>(fields[3])) { settleAnnounced(r.channel); }
             return;
         }
         record(r, fields);
@@ -203,6 +213,10 @@ public:
                                                              "not a valid",
                                                              "argument not found",
                                                              "OUT OF RANGE"};
+        if(auto const bytes = unwrittenBytes(line)) {
+            unwritten_.push_back(*bytes);
+            return;
+        }
         for(auto const b : bad) {
             if(line.contains(b)) {
                 anomaly(Kind::printer, std::string{line});
@@ -218,10 +232,13 @@ public:
     [[nodiscard]] std::size_t anomalies() const {
         std::size_t n = 0;
         for(auto const c : counts_) { n += c; }
-        return n;
+        return n - saidHoles().first;
     }
 
-    [[nodiscard]] std::size_t count(Kind k) const { return counts_[static_cast<std::size_t>(k)]; }
+    [[nodiscard]] std::size_t count(Kind k) const {
+        return counts_[static_cast<std::size_t>(k)]
+             - (k == Kind::unannounced ? saidHoles().first : 0);
+    }
 
     [[nodiscard]] std::string summary() const {
         std::uint64_t received = 0;
@@ -263,9 +280,21 @@ public:
           quiesced_,
           accountedBoots_,
           unreadBootsSaid_);
+        if(announcedBehindLast_ != 0) {
+            // announced, then the reset took the record behind the announcement: no record shows those numbers
+            out += fmt::format(
+              "announced behind a boot's last record (its next record went with the reset): {}\n",
+              announcedBehindLast_);
+        }
+        if(auto const [holes, records] = saidHoles(); holes != 0) {
+            out += fmt::format(
+              "lost with a killed printer, said by the next one: {} records in {} hole(s)\n",
+              records,
+              holes);
+        }
         for(std::size_t k = 0; k < counts_.size(); ++k) {
-            if(counts_[k] != 0) {
-                out += fmt::format("  {}: {}\n", kindName(static_cast<Kind>(k)), counts_[k]);
+            if(auto const n = count(static_cast<Kind>(k)); n != 0) {
+                out += fmt::format("  {}: {}\n", kindName(static_cast<Kind>(k)), n);
             }
         }
         for(auto const& e : examples_) { out += fmt::format("    {}\n", e); }
@@ -291,6 +320,50 @@ private:
         std::uint64_t missing{};
     };
 
+    // A hole nothing the target said covers.
+    struct Hole {
+        unsigned      channel{};
+        std::uint64_t records{};
+    };
+
+    // the fewest bytes of the probe's stream a record takes: its frame's marks and id, and three numbers
+    static constexpr std::uint64_t leastRecord{7};
+
+    // The holes that went with a killed printer, as the next one said, and their records: one a channel for each
+    // message, as many records as fit into its bytes. (The messages are in another file than the rows: their order
+    // against them is not known here.)
+    [[nodiscard]] std::pair<std::size_t,
+                            std::uint64_t>
+    saidHoles() const {
+        std::pair<std::size_t, std::uint64_t> said{};
+        std::vector<char>                     covered(holes_.size());
+        for(auto bytes : unwritten_) {
+            std::set<unsigned> channels;
+            for(std::size_t i = 0; i != holes_.size(); ++i) {
+                auto const& hole = holes_[i];
+                if(covered[i] != 0 || hole.records * leastRecord > bytes
+                   || !channels.insert(hole.channel).second)
+                {
+                    continue;
+                }
+                covered[i] = 1;
+                bytes -= hole.records * leastRecord;
+                ++said.first;
+                said.second += hole.records;
+            }
+        }
+        return said;
+    }
+
+    // the printer's "⚠ the printer before this one ended without writing N bytes of the probe's stream ..."
+    static std::optional<std::uint64_t> unwrittenBytes(std::string_view line) {
+        static constexpr std::string_view before{"ended without writing "};
+        auto const                        at = line.find(before);
+        if(at == std::string_view::npos) { return std::nullopt; }
+        auto const rest = line.substr(at + before.size());
+        return number<std::uint64_t>(rest.substr(0, rest.find(' ')));
+    }
+
     // of the numbers 0..n-1, those the image logs
     [[nodiscard]] std::uint64_t issuedLogged(std::uint32_t n) const {
         return n == 0 ? 0 : logged(0, n) + (included(0) ? 1 : 0);
@@ -312,11 +385,15 @@ private:
 
     std::array<std::size_t, static_cast<std::size_t>(Kind::count)> counts_{};
     std::vector<std::string>                                       examples_;
-    std::map<unsigned, std::uint64_t>                              pendingAnnounced_;
-    std::uint64_t                                                  toolErrors_{};
-    std::vector<std::string>                                       toolErrorExamples_;
-    std::uint64_t                                                  rows_{};
-    std::uint64_t                                                  announcedTotal_{};
+    std::vector<Hole>                                              holes_;
+    std::vector<std::uint64_t>        unwritten_;   // bytes, a message each
+    std::map<unsigned, std::uint64_t> pendingAnnounced_;
+    std::uint64_t                     toolErrors_{};
+    std::vector<std::string>          toolErrorExamples_;
+    std::uint64_t                     rows_{};
+    std::uint64_t                     announcedTotal_{};
+    // of them, those a boot wrote behind its last record that arrived (the reset took the record they belong to)
+    std::uint64_t announcedBehindLast_{};
     // An epoch is the stretch from one BOOT line to the next: the boot number alone is not unique (a flash
     // overwrites the RAM the firmware counts boots in, and the count starts at 0 again).
     std::uint32_t                epoch_{};
@@ -327,8 +404,14 @@ private:
     std::uint64_t                quiesced_{};
     std::uint64_t                accountedBoots_{};
     // the printer's "N boots passed unread" since the last BOOT line, and the skipped boots they matched
-    std::uint64_t pendingUnreadBoots_{};
-    std::uint64_t unreadBootsSaid_{};
+    std::set<std::uint16_t> pendingUnreadBoots_{};
+    std::uint64_t           unreadBootsSaid_{};
+
+    // the announcements waiting on this channel go to the boot that runs
+    void settleAnnounced(unsigned channel) {
+        channels_[{epoch_, channel}].announced += pendingAnnounced_[channel];
+        pendingAnnounced_[channel] = 0;
+    }
 
     void anomaly(Kind        k,
                  std::string what) {
@@ -358,16 +441,24 @@ private:
         return value;
     }
 
-    // the printer's row "⚠ N boot(s) passed unread (boots that logged a -> b)"
-    static std::optional<std::uint64_t> unreadBootCount(std::string_view m) {
-        auto const prefix = std::string_view{"⚠ "};
-        if(!m.starts_with(prefix)) { return std::nullopt; }
-        m.remove_prefix(prefix.size());
-        auto const space = m.find(' ');
-        if(space == std::string_view::npos || !m.substr(space).contains("passed unread")) {
+    // the printer's row "⚠ N boot(s) passed unread (boots that logged a -> b)": a, b - the boots behind a up to b
+    static std::optional<std::pair<std::uint16_t,
+                                   std::uint16_t>>
+    unreadBoots(std::string_view m) {
+        constexpr std::string_view what{"passed unread (boots that logged "};
+        constexpr std::string_view to{" -> "};
+        auto const                 at = m.find(what);
+        if(!m.starts_with("⚠ ") || at == std::string_view::npos || !m.ends_with(')')) {
             return std::nullopt;
         }
-        return number<std::uint64_t>(m.substr(0, space));
+        m.remove_prefix(at + what.size());
+        m.remove_suffix(1);
+        auto const arrow = m.find(to);
+        if(arrow == std::string_view::npos) { return std::nullopt; }
+        auto const first = number<std::uint16_t>(m.substr(0, arrow));
+        auto const last  = number<std::uint16_t>(m.substr(arrow + to.size()));
+        if(!first || !last) { return std::nullopt; }
+        return std::pair{*first, *last};
     }
 
     void boot(std::vector<std::string_view> const& f) {
@@ -386,23 +477,24 @@ private:
             if(*b == *lastBootLine_) {
                 anomaly(Kind::bootGap,
                         fmt::format("boot {} twice: a boot that logged was not counted", *b));
-            } else if(skipped != 0 || pendingUnreadBoots_ != 0) {
-                if(skipped == pendingUnreadBoots_) {
+            } else if(skipped != 0 || !pendingUnreadBoots_.empty()) {
+                if(skipped == pendingUnreadBoots_.size()) {
                     unreadBootsSaid_ += skipped;
                 } else {
                     anomaly(Kind::bootGap,
                             fmt::format("boot {} after boot {} (the printer said {} passed unread)",
                                         *b,
                                         *lastBootLine_,
-                                        pendingUnreadBoots_));
+                                        pendingUnreadBoots_.size()));
                 }
             }
         }
-        pendingUnreadBoots_ = 0;
-        lastBootLine_       = b;
+        pendingUnreadBoots_.clear();
+        lastBootLine_ = b;
         // a lost-record the old boot wrote last (its next record went with the reset) belongs to the old boot
         for(auto& [ch, n] : pendingAnnounced_) {
             channels_[{epoch_, ch}].announced += n;
+            announcedBehindLast_ += n;
             n = 0;
         }
         if(epochBoot_ || rows_ > 1) { ++epoch_; }
@@ -426,6 +518,7 @@ private:
         }
         auto& t = totals_[epoch_];
         t[*p]   = n;
+        tailMissing(*p, *n);
         if(*p + 1 != numProducers) { return; }
         // the last producer's TOTAL: hold every channel of this boot to what its producers issued (not a boot the
         // files begin in the middle of: its early records were never seen)
@@ -493,6 +586,21 @@ private:
         if(ok) { ++accountedBoots_; }
         if(onQuiesced) { onQuiesced(); }
         // a quiet phase resets nothing: the next flood's numbers go on from here
+    }
+
+    // A producer's TOTAL shows the records it issued after its last one that arrived: missing like a hole between
+    // two records (no later record of it shows them). Its place moves to its last number, so a flood after a quiet
+    // phase counts on from there and the tail is not counted twice. A boot the files begin in the middle of and
+    // whose producer sent nothing: unknown, not counted.
+    void tailMissing(unsigned      p,
+                     std::uint32_t issued) {
+        auto& pr = producers_[{epoch_, p}];
+        if(issued == 0 || (pr.last && *pr.last + 1 >= issued)) { return; }
+        if(!pr.last && !epochComplete_) { return; }
+        auto const gap = pr.last ? logged(*pr.last, issued) : issuedLogged(issued);
+        pr.missing += gap;
+        if(pr.channel) { channels_[{epoch_, *pr.channel}].missing += gap; }
+        pr.last = issued - 1;
     }
 
     void record(Row const&                           r,
@@ -591,6 +699,7 @@ private:
         pr.last = s;
         ++pr.received;
         if(ch.missing > ch.announced) {
+            holes_.push_back(Hole{.channel = r.channel, .records = ch.missing - ch.announced});
             anomaly(Kind::unannounced,
                     fmt::format("boot {} channel {}: {} missing, {} announced, at {}",
                                 *b,

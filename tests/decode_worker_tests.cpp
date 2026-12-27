@@ -106,6 +106,27 @@ void errorReachesThePusher() {
     } catch(std::runtime_error const&) { again = true; }
     CHECK(!again, "once");
 }
+
+// An item with `then` runs it on the worker once every item pushed before it is decoded, in place of a decode.
+void thenBehindTheDecodes() {
+    std::vector<std::size_t> seen;   // touched only by the worker until barrier()
+    std::vector<std::size_t> atThen;
+    {
+        Worker w{[&](Worker::Item& i) {
+            seen.push_back(i.slot);
+            return true;
+        }};
+        for(std::size_t k = 0; k != 50; ++k) { w.push(item(k, 1, 0)); }
+        w.push(Worker::Item{.slot = 0, .bytes = {}, .haltedRecently = false, .then = [&] {
+                                atThen.push_back(seen.size());
+                            }});
+        w.push(item(50, 1, 0));
+        w.barrier();
+        CHECK(atThen.size() == 1 && atThen[0] == 50,
+              "then: behind the 50 decodes pushed before it");
+        CHECK(seen.size() == 51, "and not decoded itself");
+    }
+}
 }   // namespace
 
 int main(int    argc,
@@ -119,5 +140,6 @@ int main(int    argc,
                                {"destructorDecodesTheRest", destructorDecodesTheRest},
                                {            "boundedQueue",             boundedQueue},
                                {   "errorReachesThePusher",    errorReachesThePusher},
+                               {    "thenBehindTheDecodes",     thenBehindTheDecodes},
     });
 }

@@ -136,6 +136,16 @@ void ledger() {
     CHECK(told.size() == 1 && told[0].contains("3 log records") && told[0].contains("no RTT ring"),
           "the no-ring slot is told at once");
     CHECK(loss.ledger(noRing, t0 + std::chrono::seconds{9}).empty(), "once");
+
+    // the target booted again and counts from 0: what it loses then is new, also while it is less than was told before
+    auto const rebooted = uc_log::printer::decodeLossLedger(ledgerBytes({
+      {0, 0},
+      {0, 0},
+      {2, 0}
+    }));
+    auto const anew     = loss.ledger(rebooted, t0 + std::chrono::seconds{10});
+    CHECK(anew.size() == 1 && anew[0].contains("2 log records"),
+          "a count that went back starts again: the new boot's loss is told");
 }
 
 void maps() {
