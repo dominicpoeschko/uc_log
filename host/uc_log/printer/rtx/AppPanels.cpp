@@ -172,7 +172,7 @@ void App::openPanel(Tab kind) {
     if(panel_ == kind) { return; }
     panel_ = kind;
     if(kind == Tab::debugger && !pages_.probesAsked) {
-        // the probes on USB: listed the first time the page opens (the reader asks the DLL only on request)
+        // the probes of both kinds: listed the first time the page opens
         pages_.probesAsked = true;
         act(WindowAction{action::ListProbes{}});
     }

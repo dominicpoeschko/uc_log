@@ -633,6 +633,8 @@ int main() {
           "status");
     CHECK(as<ctl::StatusAnswer>(status) != nullptr
             && as<ctl::StatusAnswer>(status)->backend == uc_log::printer::Backend::probe
+            && as<ctl::StatusAnswer>(status)->connection.by == uc_log::printer::ConnectBy::usb
+            && as<ctl::StatusAnswer>(status)->connection.probe == "0BADF00D"
             && as<ctl::StatusAnswer>(status)->probeWay == uc_log::printer::ProbeWay::usb
             && as<ctl::StatusAnswer>(status)->swclk == uc_log::printer::Kilohertz{50'000},
           "status: the probe's kind, the way to it and its clock, there and back");
@@ -661,6 +663,10 @@ int main() {
         CHECK(reset(R"({"cmd":"reset","line":false})") && reset(request("reset"))
                 && fake.lineResets == 1,
               "reset without line: the ordinary reset");
+        CHECK(reset(R"({"cmd":"reset","line":true,"changes":2})") && fake.lineResets == 2,
+              "for the connection the printer still has: done");
+        CHECK(!reset(R"({"cmd":"reset","line":true,"changes":1})") && fake.lineResets == 2,
+              "for one that is over: nothing done");
     }
     {
         auto const written = askNamed("write_two");   // 0 and 0x12345678
@@ -673,6 +679,9 @@ int main() {
         CHECK(errorOf(askNamed("write_nothing")) == "write: nothing to write", "nothing to write");
     }
     CHECK(errorOf(askNamed("flash")) == "no hex file", "a failed flash says why");
+    CHECK(errorOf(askNamed("flash_connected_elsewhere"))
+            .starts_with("nothing done: the printer was connected to another debug probe"),
+          "a flash meant for the board of another probe");
     {
         auto const halted = askNamed("halt");
         CHECK(as<ctl::HaltAnswer>(halted) != nullptr && as<ctl::HaltAnswer>(halted)->halted,

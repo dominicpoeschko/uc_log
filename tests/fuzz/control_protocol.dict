@@ -30,6 +30,7 @@
 "\"writes\""
 "\"index\""
 "\"line\""
+"\"changes\""
 "\"streams\""
 "\"min_level\""
 "\"modules\""

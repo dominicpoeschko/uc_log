@@ -55,12 +55,12 @@ namespace action {
         std::size_t index{};
     };
 
-    struct ChooseWay {
-        ConnectBy by;
+    struct ConnectAt {   // the probe at the address, one of that kind
+        Backend backend;
     };
 
-    struct PickProbe {
-        std::string name;   // "" any: the only one on USB, or that answers a search
+    struct PickProbe {   // of either kind: Connect goes there
+        ProbePick probe;
     };
 
     struct PanicCause {
@@ -91,6 +91,7 @@ namespace action {
     struct ListProbes {};
 
     struct Connect {
+        Backend     backend;
         ConnectBy   by;
         std::string host;    // by address
         std::string probe;   // on USB, by a search: this one ("" the only one)
@@ -166,7 +167,7 @@ namespace action {
 
 using WindowAction = std::variant<action::Run,
                                   action::Edit,
-                                  action::ChooseWay,
+                                  action::ConnectAt,
                                   action::PickProbe,
                                   action::PanicCause,
                                   action::ArmPanic,

@@ -37,7 +37,8 @@ struct FakeTargetPort final : printer::TargetPort {
     std::atomic<bool>
       waits{};   // the transport behind it waits by itself: target_op::Wait reaches onAccess
     std::vector<Probe>                 probeList{};
-    std::optional<printer::ProbeInUse> probe{};   // set before another thread asks
+    std::vector<std::string>           probeNotes{};   // why some are not in it
+    std::optional<printer::ProbeInUse> probe{};        // set before another thread asks
 
     FakeTargetPort() = default;
 
@@ -89,12 +90,12 @@ struct FakeTargetPort final : printer::TargetPort {
         said("Reset debugger");
     }
 
-    void refreshProbes() override {
+    void refreshProbes(ProbeKinds kinds) override {
         ++probesVersion;
-        said("Refresh probes");
+        said(kinds == ProbeKinds::all ? "Refresh probes" : "Refresh the Kvasir probes");
     }
 
-    std::vector<Probe> getProbes() const override { return probeList; }
+    ProbeList getProbes() const override { return {.probes = probeList, .notes = probeNotes}; }
 
     std::uint64_t getProbesVersion() const override { return probesVersion; }
 
@@ -102,8 +103,8 @@ struct FakeTargetPort final : printer::TargetPort {
         std::string const by = settings.by == printer::ConnectBy::usb    ? "on USB"
                              : settings.by == printer::ConnectBy::search ? "by a search"
                                                                          : "by address";
-        said("Set connection: host \"" + settings.host + "\" probe \"" + settings.probe + "\" "
-             + by);
+        said("Set connection: " + std::string{printer::nameOf(settings.backend)} + " host \""
+             + settings.host + "\" probe \"" + settings.probe + "\" " + by);
     }
 
     void setNoLogTimeout(std::uint32_t seconds) override {

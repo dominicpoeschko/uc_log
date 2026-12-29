@@ -80,7 +80,7 @@ PrinterFacts facts() {
     p.product      = "J-Link";
     p.nickName     = "left";
     p.onUsb        = true;
-    f.probes.push_back(p);
+    f.probes.probes.push_back(p);
     return f;
 }
 
@@ -115,108 +115,134 @@ void settingsRows() {
           "Port …: a value for the prompt");
 }
 
+ProbePick pick(Backend     backend,
+               ConnectBy   by,
+               std::string name = {}) {
+    return {.backend = backend, .by = by, .name = std::move(name)};
+}
+
+TargetPort::Probe kvasirFound() {
+    return {.serialNumber = 0x5100'0001,
+            .product      = "Kvasir probe at 192.0.2.21",
+            .nickName     = "bench",
+            .onUsb        = false,
+            .kvasir       = true};
+}
+
+TargetPort::Probe kvasirPlugged() {
+    return {.serialNumber = 0x0BAD'F00D,
+            .product      = "Kvasir probe",
+            .nickName     = "1-4",
+            .onUsb        = true,
+            .kvasir       = true};
+}
+
+// the probe a button of that text picks
+std::optional<ProbePick> pickedBy(Page const&      page,
+                                  std::string_view text) {
+    auto const        a    = actionOf(page, text);
+    auto const* const pick = a ? std::get_if<action::PickProbe>(&*a) : nullptr;
+    return pick != nullptr ? std::optional{pick->probe} : std::nullopt;
+}
+
+// the connection lists the probes of both kinds, whichever is chosen or in use
 void debuggerRows() {
-    auto           f = facts();
+    auto f = facts();
+    f.probes.probes.push_back(kvasirFound());
+    f.probes.probes.push_back(kvasirPlugged());
+    f.probes.notes.emplace_back("Kvasir probes on USB could not be looked for: no USB");
     DebuggerChoice c;
-    c.probe = "left";
-    auto b  = debuggerForm(f, c);
-    CHECK(has(b, "○ not running") && has(b, "▶ running") && has(b, "◉ USB J-Link 123 \"left\""),
-          "the link, the core, the probe chosen by its nickname");
-    auto const pick = actionOf(b, "J-Link 123");
-    CHECK(pick && std::get_if<action::PickProbe>(&*pick) != nullptr
-            && std::get<action::PickProbe>(*pick).name == "123",
-          "a probe picked by its serial number");
+    c.probe.name = "left";
+    auto b       = debuggerForm(f, c);
+    CHECK(has(b, "○ not running") && has(b, "▶ running"), "the link, the core");
+    CHECK(has(b, "◉ J-Link 123 \"left\" · on USB") && has(b, "→ the J-Link \"left\""),
+          "the probe chosen by its nickname");
+    CHECK(has(b, "○ Kvasir probe at 192.0.2.21 51000001 \"bench\" · on the network")
+            && has(b, "○ Kvasir probe 0BADF00D \"1-4\" · on USB"),
+          "the Kvasir probes beside the J-Links");
+    CHECK(has(b, "○ the only J-Link on USB") && has(b, "○ the only Kvasir probe on USB")
+            && has(b, "○ the only Kvasir probe that answers a search"),
+          "and the only one of each way");
+    CHECK(has(b, "⚠ Kvasir probes on USB could not be looked for: no USB"),
+          "what could not be looked for");
+    CHECK(pickedBy(b, "J-Link 123") == pick(Backend::jlink, ConnectBy::usb, "123"),
+          "a J-Link picked by its serial number");
+    CHECK(pickedBy(b, "Kvasir probe at 192.0.2.21")
+            == pick(Backend::probe, ConnectBy::search, "51000001"),
+          "a row sets the kind and the way: one on the network by a search");
+    CHECK(pickedBy(b, "Kvasir probe 0BADF00D") == pick(Backend::probe, ConnectBy::usb, "0BADF00D"),
+          "one on USB there");
+    CHECK(pickedBy(b, "the only Kvasir probe on USB") == pick(Backend::probe, ConnectBy::usb),
+          "the only one by no name");
     auto const halt = actionOf(b, "Halt");
     CHECK(halt && std::get_if<action::Core>(&*halt) != nullptr
             && std::holds_alternative<target_op::Halt>(std::get<action::Core>(*halt).op),
           "halt: a core op");
+
+    c.probe = pick(Backend::probe, ConnectBy::search, "bench");
+    b       = debuggerForm(f, c);
+    CHECK(has(b, "→ the Kvasir probe \"bench\" a search finds")
+            && has(b, "◉ Kvasir probe at 192.0.2.21") && has(b, "○ Kvasir probe 0BADF00D")
+            && has(b, "○ J-Link 123"),
+          "a Kvasir probe chosen: the J-Links stay in the list");
+    c.probe = pick(Backend::probe, ConnectBy::usb, "0badf00d");
+    b       = debuggerForm(f, c);
+    CHECK(has(b, "→ the Kvasir probe 0BADF00D on USB") && has(b, "◉ Kvasir probe 0BADF00D")
+            && has(b, "○ Kvasir probe at 192.0.2.21"),
+          "one on USB, by its serial number");
+
     f.halted = true;
-    c.by     = ConnectBy::address;
+    c.probe  = pick(Backend::jlink, ConnectBy::address);
     c.host   = "192.0.2.7";
     b        = debuggerForm(f, c);
-    CHECK(has(b, "⏸ halted") && has(b, "the J-Link at 192.0.2.7") && !has(b, "J-Link 123"),
-          "halted; over IP the host instead of the probes");
+    CHECK(has(b, "⏸ halted") && has(b, "→ the J-Link at 192.0.2.7")
+            && has(b, "at an address:◉ J-Link") && has(b, "○ Kvasir probe")
+            && !has(b, "◉ J-Link 123"),
+          "halted; at an address: whose, and none of the list");
+    auto const at = actionOf(b, "○ Kvasir probe");
+    CHECK(at.has_value(), "the other kind to choose");
+    c.probe.backend = Backend::probe;
+    CHECK(has(debuggerForm(f, c), "→ the Kvasir probe at 192.0.2.7"), "a Kvasir probe there");
+}
 
-    // --backend probe: the Kvasir probes a search found and those on USB, each under its way; no J-Link
-    TargetPort::Probe kvasir;
-    kvasir.serialNumber = 0x5100'0001;
-    kvasir.product      = "Kvasir probe at 192.0.2.21";
-    kvasir.nickName     = "probe-51000001";
-    kvasir.kvasir       = true;
-    f.probes.push_back(kvasir);
-    TargetPort::Probe plugged;
-    plugged.serialNumber = 0x0BAD'F00D;
-    plugged.product      = "Kvasir probe";
-    plugged.onUsb        = true;
-    plugged.kvasir       = true;
-    f.probes.push_back(plugged);
-    DebuggerChoice k;
-    k.kvasir = true;
-    k.by     = ConnectBy::search;
-    b        = debuggerForm(f, k);
-    CHECK(has(b, "◉ search") && has(b, "○ USB") && has(b, "○ IP")
-            && has(b, "the only Kvasir probe that answers a search")
-            && has(b, "◉ any: the only Kvasir probe that answers")
-            && has(b, "○ Kvasir probe at 192.0.2.21 51000001 \"probe-51000001\"")
-            && !has(b, "J-Link") && !has(b, "0BADF00D") && !has(b, "by serial number"),
-          "a search: the probes it found, no J-Link, none on USB");
-    auto const usb = actionOf(b, "USB");
-    CHECK(usb && std::get_if<action::ChooseWay>(&*usb) != nullptr
-            && std::get<action::ChooseWay>(*usb).by == ConnectBy::usb,
-          "USB: a way of its own");
-    k.probe = "probe-51000001";
-    b       = debuggerForm(f, k);
-    CHECK(has(b, "the Kvasir probe \"probe-51000001\" a search finds")
-            && has(b, "◉ Kvasir probe at 192.0.2.21"),
-          "the one named: chosen by its name");
-    k.choose(ConnectBy::usb);
-    b = debuggerForm(f, k);
-    CHECK(k.probe.empty() && has(b, "◉ USB") && has(b, "○ search")
-            && has(b, "the only Kvasir probe on USB")
-            && has(b, "◉ any: the only Kvasir probe on USB")
-            && has(b, "○ USB Kvasir probe 0BADF00D") && !has(b, "at 192.0.2.21"),
-          "on USB: the probes there; the name a search knew is none of theirs");
-    k.probe = "0badf00d";
-    b       = debuggerForm(f, k);
-    CHECK(has(b, "the Kvasir probe 0BADF00D on USB") && has(b, "◉ USB Kvasir probe 0BADF00D")
-            && has(b, "○ any"),
-          "the one named by its serial number");
-    k.choose(ConnectBy::search);
-    CHECK(k.probe == "0badf00d", "a serial number names the same probe in a search");
-    k.by   = ConnectBy::address;
-    k.host = "192.0.2.21";
-    b      = debuggerForm(f, k);
-    CHECK(has(b, "the Kvasir probe at 192.0.2.21") && !has(b, "J-Link"), "at an address");
-    c.by = ConnectBy::usb;
-    c.host.clear();
-    b = debuggerForm(f, c);
-    CHECK(has(b, "J-Link 123") && !has(b, "Kvasir probe at"),
-          "the J-Link backend: no Kvasir probe");
+// a kind the printer cannot use is listed all the same, with the reason instead of a choice
+void refusedKindRows() {
+    auto f = facts();
+    f.probes.probes.push_back(kvasirPlugged());
+    f.kvasirRefused = "a Kvasir probe reaches an RP2350 only, not ANOTHER";
+    auto const b    = debuggerForm(f, {});
+    CHECK(has(b, "Kvasir probe 0BADF00D \"1-4\" · on USB") && !has(b, "○ Kvasir probe"),
+          "listed, and nothing to choose");
+    CHECK(has(b, "not to choose here: a Kvasir probe reaches an RP2350 only, not ANOTHER"), "why");
+    CHECK(!pickedBy(b, "Kvasir probe") && !has(b, "the only Kvasir probe"), "no button for one");
+    CHECK(pickedBy(b, "J-Link 123").has_value(), "the J-Links as ever");
 }
 
 // the Link box says which probe the printer is on, as far as the transport told it
 void probeInUseRow() {
     auto           f = facts();
     DebuggerChoice c;
-    CHECK(!has(debuggerForm(f, c), "SWCLK") && !has(debuggerForm(f, c), "serial"),
+    CHECK(!has(debuggerForm(f, c), "SWCLK") && !has(debuggerForm(f, c), "last connection"),
           "before the first connection: nothing said of a probe");
-    f.probe  = ProbeInUse{.serial = 0x0BAD'F00D,
-                          .way    = ProbeWay::usb,
-                          .build  = "2.1.0-0a1b2c3d",
-                          .swclk  = Kilohertz{25'000}};
-    c.kvasir = true;
+    f.probe = ProbeInUse{.backend = Backend::probe,
+                         .serial  = 0x0BAD'F00D,
+                         .way     = ProbeWay::usb,
+                         .build   = "2.1.0-0a1b2c3d",
+                         .swclk   = Kilohertz{25'000}};
     CHECK(has(debuggerForm(f, c),
-              "Kvasir probe 0BADF00D on USB · build 2.1.0-0a1b2c3d · SWCLK 25000 kHz"),
-          "a Kvasir probe on USB: its serial number, its firmware, its clock");
+              "last connection: Kvasir probe 0BADF00D on USB · build 2.1.0-0a1b2c3d · SWCLK 25000 "
+              "kHz"),
+          "a Kvasir probe on USB, whatever the page has chosen since: its serial number, its "
+          "firmware, its clock");
     f.probe->way = ProbeWay::network;
     f.probe->swclk.reset();
     CHECK(has(debuggerForm(f, c), "Kvasir probe 0BADF00D on the network · build 2.1.0-0a1b2c3d")
             && !has(debuggerForm(f, c), "SWCLK"),
           "on the network; a clock nobody told is left out");
-    f.probe  = ProbeInUse{.serial = 123};
-    c.kvasir = false;
-    CHECK(has(debuggerForm(f, c), "J-Link 123") && !has(debuggerForm(f, c), "build")
-            && !has(debuggerForm(f, c), "J-Link 123 on"),
+    f.probe = ProbeInUse{.serial = 123};
+    CHECK(has(debuggerForm(f, c), "last connection: J-Link 123")
+            && !has(debuggerForm(f, c), "build")
+            && !has(debuggerForm(f, c), "last connection: J-Link 123 on"),
           "a J-Link: its serial number, and nothing it does not tell");
 }
 
@@ -365,6 +391,7 @@ int main(int    argc,
                              {
                                {      "settingsRows",       settingsRows},
                                {      "debuggerRows",       debuggerRows},
+                               {   "refusedKindRows",    refusedKindRows},
                                {     "probeInUseRow",      probeInUseRow},
                                {    "statisticsRows",     statisticsRows},
                                {"appendKeepsActions", appendKeepsActions},

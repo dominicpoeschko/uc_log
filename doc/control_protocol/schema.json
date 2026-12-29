@@ -165,6 +165,16 @@
       {
         "type": "object",
         "properties": {
+          "changes": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/uint32_t"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "cmd": {
             "const": "reset"
           },
@@ -184,6 +194,16 @@
       {
         "type": "object",
         "properties": {
+          "changes": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/uint32_t"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "cmd": {
             "const": "flash"
           }
@@ -530,6 +550,19 @@
           "$ref": "#/$defs/uint32_t"
         }
       },
+      "uc_log::printer::Backend": {
+        "type": "string",
+        "oneOf": [
+          {
+            "title": "jlink",
+            "const": "jlink"
+          },
+          {
+            "title": "probe",
+            "const": "probe"
+          }
+        ]
+      },
       "uc_log::printer::Kilohertz": {
         "type": "integer",
         "minimum": 0,
@@ -574,20 +607,45 @@
         "type": "object",
         "properties": {
           "backend": {
-            "type": "string",
-            "oneOf": [
-              {
-                "title": "jlink",
-                "const": "jlink"
-              },
-              {
-                "title": "probe",
-                "const": "probe"
-              }
-            ]
+            "$ref": "#/$defs/uc_log::printer::Backend"
           },
           "cmd": {
             "const": "status"
+          },
+          "connection": {
+            "type": "object",
+            "properties": {
+              "backend": {
+                "$ref": "#/$defs/uc_log::printer::Backend"
+              },
+              "by": {
+                "type": "string",
+                "oneOf": [
+                  {
+                    "title": "usb",
+                    "const": "usb"
+                  },
+                  {
+                    "title": "search",
+                    "const": "search"
+                  },
+                  {
+                    "title": "address",
+                    "const": "address"
+                  }
+                ]
+              },
+              "changes": {
+                "$ref": "#/$defs/uint32_t"
+              },
+              "host": {
+                "type": "string"
+              },
+              "probe": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
           },
           "errors": {
             "$ref": "#/$defs/uint64_t"

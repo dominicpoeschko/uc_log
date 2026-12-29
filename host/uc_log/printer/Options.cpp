@@ -239,7 +239,8 @@ namespace {
             "how the target is reached: 'jlink' (a SEGGER J-Link through its DLL) or 'probe' (a "
             "Kvasir debug probe: at --host over the network, on USB with --usb_probe, or with "
             "neither the one a search on the network finds; --jlink_script_file and "
-            "--rtt_via_dll mean nothing to it). From the firmware tree "
+            "--rtt_via_dll mean nothing to it). What the printer starts with: its window lists the "
+            "probes of both kinds and changes to any of them. From the firmware tree "
             "(target_add_uc_log_rtt_jlink BACKEND) or by hand",
             Type::text,
             "jlink",

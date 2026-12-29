@@ -5,6 +5,7 @@
 #include "support/CheckFmt.hpp"
 #include "uc_log/printer/Questions.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <filesystem>
 #include <fmt/format.h>
@@ -34,17 +35,16 @@ void everyQuestionSaysWhat() {
         f <= static_cast<unsigned>(Field::profileCores);
         ++f)
     {
-        auto const q = questionOf(static_cast<Field>(f), 3, "J-Link");
+        auto const q = questionOf(static_cast<Field>(f), 3);
         CHECK(!q.title.empty() && !q.about.empty() && !q.placeholder.empty(),
               fmt::format("question {}: a title, what it is about, a placeholder", f).c_str());
     }
-    CHECK(questionOf(Field::duplexPort, 3, "J-Link").title.contains("channel 3"),
-          "a channel's port: which");
-    CHECK(questionOf(Field::host, 0, "Kvasir probe").title.contains("The Kvasir probe over IP")
-            && !questionOf(Field::host, 0, "Kvasir probe").title.contains("J-Link"),
-          "the host: named as the transport names itself");
-    CHECK(questionOf(Field::watch, 0, "J-Link").firstMarked
-            && !questionOf(Field::probe, 0, "J-Link").firstMarked,
+    CHECK(questionOf(Field::duplexPort, 3).title.contains("channel 3"), "a channel's port: which");
+    CHECK(
+      questionOf(Field::host, 0, Backend::probe).title.contains("The Kvasir probe at an address")
+        && questionOf(Field::host, 0, Backend::jlink).title.contains("The J-Link at an address"),
+      "the address: whose");
+    CHECK(questionOf(Field::watch, 0).firstMarked && !questionOf(Field::probe, 0).firstMarked,
           "the watch's first match is marked (part of a name is no answer); a probe is typed");
 }
 
@@ -80,65 +80,106 @@ void addresses() {
     }
 }
 
+ProbePick pick(Backend     backend,
+               ConnectBy   by,
+               std::string name = {}) {
+    return {.backend = backend, .by = by, .name = std::move(name)};
+}
+
+TargetPort::Probe usbJLink() {
+    return {.serialNumber = 123,
+            .product      = "J-Link",
+            .nickName     = "left",
+            .onUsb        = true,
+            .kvasir       = false};
+}
+
+TargetPort::Probe ipJLink() {
+    return {.serialNumber = 456,
+            .product      = "J-Link",
+            .nickName     = {},
+            .onUsb        = false,
+            .kvasir       = false};
+}
+
+TargetPort::Probe foundKvasir() {
+    return {.serialNumber = 0x5100'0001,
+            .product      = "Kvasir probe at 192.0.2.9",
+            .nickName     = "bench",
+            .onUsb        = false,
+            .kvasir       = true};
+}
+
+TargetPort::Probe usbKvasir() {
+    return {.serialNumber = 0x0BAD'F00D,
+            .product      = "Kvasir probe",
+            .nickName     = "1-4",
+            .onUsb        = true,
+            .kvasir       = true};
+}
+
+// both kinds, whichever is chosen now
 void probes() {
-    TargetPort::Probe usb;
-    usb.serialNumber = 123;
-    usb.product      = "J-Link";
-    usb.nickName     = "left";
-    usb.onUsb        = true;
-    TargetPort::Probe ip;
-    ip.serialNumber = 456;
-    ip.product      = "J-Link";
-    auto const c    = probeChoices({usb, ip}, "left");
+    std::vector<TargetPort::Probe> const all{usbJLink(), ipJLink(), foundKvasir(), usbKvasir()};
+    ProbePick const                      left{Backend::jlink, ConnectBy::usb, "left"};
+    auto const                           c = probeChoices(all, left);
     CHECK_EQ(texts(c),
-             (std::vector<std::string>{"any", "J-Link 123 \"left\""}),
-             "the only one on USB, then each on USB (none over IP)");
-    CHECK(c[1].value == "123" && c[1].on && !c[0].on,
-          "by its serial number, ticked by its nickname");
-    CHECK(probeChoices({usb}, "")[0].on, "none named: any");
-    // what a probe backend finds (ProbeTransport::listProbes): one that answers a search, one on USB - each for its
-    // way, by its serial number as the probe's own page and --usb_probe write it
-    TargetPort::Probe kvasir;
-    kvasir.serialNumber = 0x5100'0001;
-    kvasir.product      = "Kvasir probe at 192.0.2.9";
-    kvasir.nickName     = "probe-51000001";
-    kvasir.kvasir       = true;
-    TargetPort::Probe plugged;
-    plugged.serialNumber = 0x0BAD'F00D;
-    plugged.product      = "Kvasir probe";
-    plugged.onUsb        = true;
-    plugged.kvasir       = true;
-    auto const found
-      = probeChoices({kvasir, plugged, ip}, "probe-51000001", true, ConnectBy::search);
-    CHECK_EQ(
-      texts(found),
-      (std::vector<std::string>{"any", "Kvasir probe at 192.0.2.9 51000001 \"probe-51000001\""}),
-      "a search: the Kvasir probe on the network, none on USB, no J-Link");
-    CHECK(found[1].value == "51000001" && found[1].on && found[1].detail == "on the network",
-          "by its serial number, ticked by its name");
-    CHECK(found[0].detail == "the only Kvasir probe that answers",
-          "any: the only one that answers");
-    auto const onUsb = probeChoices({kvasir, plugged, usb}, "0badf00d", true, ConnectBy::usb);
-    CHECK_EQ(texts(onUsb),
-             (std::vector<std::string>{"any", "Kvasir probe 0BADF00D"}),
-             "on USB: the Kvasir probe there, none on the network, no J-Link");
-    CHECK(onUsb[1].value == "0BADF00D" && onUsb[1].on && onUsb[1].detail == "on USB"
-            && onUsb[0].detail == "the only Kvasir probe on USB",
-          "by its serial number, however it was typed");
-    CHECK(probeChoices({}, "", true, ConnectBy::usb)[0].detail == "the only Kvasir probe on USB",
-          "none found: still the backend's words");
-    kvasir.product = "a probe of another name";
-    CHECK_EQ(probeChoices({kvasir}, "", true, ConnectBy::search).size(),
-             2U,
-             "known by its kind, not by its product's text");
-    CHECK(questionOf(Field::probe, 0, "Kvasir probe", true, ConnectBy::usb).title.contains("on USB")
-            && !questionOf(Field::probe, 0, "Kvasir probe", true, ConnectBy::search)
-                  .title.contains("on USB"),
-          "the question names the way");
-    CHECK(questionOf(Field::probe, 0, "Kvasir probe", true).title.contains("Kvasir probe")
-            && questionOf(Field::host, 0, "Kvasir probe", true).title.contains("Kvasir probe")
-            && questionOf(Field::probe, 0, "J-Link").title.contains("J-Link"),
-          "the backend's own words for the probe and the host");
+             (std::vector<std::string>{"any",
+                                       "J-Link 123 \"left\"",
+                                       "J-Link 456",
+                                       "Kvasir probe at 192.0.2.9 51000001 \"bench\"",
+                                       "Kvasir probe 0BADF00D \"1-4\""}),
+             "the only one of the way chosen, then every probe of both kinds");
+    CHECK(c[1].on && std::ranges::count_if(c, &Choice::on) == 1, "one ticked, by its nickname");
+    CHECK(c[0].detail == "the only J-Link on USB" && c[1].detail == "on USB"
+            && c[3].detail == "on the network",
+          "where each is");
+    ProbePick const searched{Backend::probe, ConnectBy::search, "51000001"};
+    auto const      k = probeChoices(all, searched);
+    CHECK(k[3].on && !k[4].on && k[0].detail == "the only Kvasir probe that answers a search",
+          "a Kvasir probe by its serial number");
+    CHECK(probeChoices(all, pick(Backend::jlink, ConnectBy::address)).size() == all.size(),
+          "from an address: no way that has an only one");
+    auto const refused = probeChoices(all, left, [](Backend b) {
+        return b == Backend::probe ? "another chip" : "";
+    });
+    CHECK(refused[4].detail == "on USB - another chip" && refused[1].detail == "on USB",
+          "a kind the printer cannot use is listed, and why");
+}
+
+// what is typed or chosen names a probe, its kind and its way
+void probeNames() {
+    std::vector<TargetPort::Probe> const all{usbJLink(), ipJLink(), foundKvasir(), usbKvasir()};
+    ProbePick const                      onJLink{Backend::jlink, ConnectBy::usb, {}};
+    auto const named = [&](std::string_view text) { return probeNamed(text, all, onJLink); };
+    for(auto const& p : all) {
+        CHECK(named(rowText(p)) == pickOf(p), "a row's own text: that probe");
+    }
+    CHECK(named("left") == pick(Backend::jlink, ConnectBy::usb, "123"), "a J-Link's nickname");
+    CHECK(named("bench") == pick(Backend::probe, ConnectBy::search, "51000001"),
+          "a Kvasir probe's name changes the kind");
+    CHECK(named("0badf00d") == pick(Backend::probe, ConnectBy::usb, "0BADF00D"),
+          "one on USB by its serial number, however it is typed");
+    CHECK(named("away") == pick(Backend::jlink, ConnectBy::usb, "away"),
+          "a name none has: tried the way chosen");
+    CHECK(named("") == onJLink, "none: the only one there");
+
+    // a serial number that is one of each kind: the kind chosen now
+    auto twin         = usbJLink();
+    twin.serialNumber = 51000001;
+    std::vector<TargetPort::Probe> const both{twin, foundKvasir()};
+    ProbePick const                      searched{Backend::probe, ConnectBy::search, {}};
+    CHECK(probeNamed("51000001", both, searched)->backend == Backend::probe
+            && probeNamed("51000001", both, onJLink)->backend == Backend::jlink,
+          "each to its kind");
+    CHECK(probeNamed(rowText(twin), both, searched) == pickOf(twin),
+          "a row is never the other one");
+
+    CHECK(!probeNamed("nobody", all, pick(Backend::probe, ConnectBy::usb)),
+          "a Kvasir probe on USB has no name but its serial number");
+    CHECK(probeNamed("away", all, pick(Backend::probe, ConnectBy::address))
+            == pick(Backend::probe, ConnectBy::search, "away"),
+          "from an address: a name is searched for");
 }
 
 // a tree of its own: dir/{a/, b.json, c.txt, .hidden/}
@@ -222,6 +263,7 @@ int main(int    argc,
                                {     "recentAndNumbers",      recentAndNumbers},
                                {            "addresses",             addresses},
                                {               "probes",                probes},
+                               {           "probeNames",            probeNames},
                                {                "paths",                 paths},
                                {      "symbolsAndTimes",       symbolsAndTimes},
     });

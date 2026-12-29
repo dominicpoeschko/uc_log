@@ -191,11 +191,16 @@ public:
     static constexpr std::chrono::milliseconds searchWait{1000};
 
     /// The probes a search on the network finds - their serial number, their name as the nickname, and where they are
-    /// and whether they speak this program's protocol as the product - and the probes on USB (onUsb; where on the bus
-    /// as the nickname). Nothing of either for a connector without it. No J-Link: a printer runs one transport
-    /// (BasicRttReader<TransportT>), and a J-Link in this list could not be connected to from it; the J-Link backend
-    /// lists the J-Links.
+    /// and whether they speak this program's protocol as the product - and the probes on USB (listUsb). Nothing of
+    /// either for a connector without it. No J-Link: those are the other transport's to list.
     static std::vector<Probe> listProbes() {
+        auto out = listFound();
+        out.append_range(listUsb());
+        return out;
+    }
+
+    /// Those a search on the network finds, after searchWait.
+    static std::vector<Probe> listFound() {
         std::vector<Probe> out;
         for(auto const& found : search()) {
             out.push_back(
@@ -207,6 +212,12 @@ public:
                     .onUsb        = false,
                     .kvasir       = true});
         }
+        return out;
+    }
+
+    /// Those on USB: onUsb, and where on the bus as the nickname.
+    static std::vector<Probe> listUsb() {
+        std::vector<Probe> out;
         if constexpr(requires { Connector::usbProbes(); }) {
             for(auto const& p : Connector::usbProbes()) {
                 out.push_back(Probe{.serialNumber = p.serial,
@@ -403,9 +414,10 @@ public:
     [[nodiscard]] uc_log::printer::ProbeInUse inUse() const {
         using uc_log::printer::ProbeWay;
         namespace si = mp_units::si;
-        return {.serial = client_.welcome().serial,
-                .way    = onUsb() ? ProbeWay::usb : ProbeWay::network,
-                .build  = std::string{std::string_view{client_.welcome().build}},
+        return {.backend = uc_log::printer::Backend::probe,
+                .serial  = client_.welcome().serial,
+                .way     = onUsb() ? ProbeWay::usb : ProbeWay::network,
+                .build   = std::string{std::string_view{client_.welcome().build}},
                 .swclk
                 = uc_log::printer::Kilohertz{speed_.numerical_value_in(si::kilo<si::hertz>)}};
     }

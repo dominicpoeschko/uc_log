@@ -83,12 +83,13 @@ void App::act(WindowAction const& a) {
         ask(e->field, e->index);
         return;
     }
-    if(auto const* w = std::get_if<action::ChooseWay>(&a)) {
-        pages_.debugger.choose(w->by);
+    if(auto const* c = std::get_if<action::ConnectAt>(&a)) {
+        pages_.debugger.probe.backend = c->backend;
+        pages_.debugger.probe.by      = ConnectBy::address;
         return;
     }
     if(auto const* p = std::get_if<action::PickProbe>(&a)) {
-        pages_.debugger.probe = p->name;
+        pages_.debugger.probe = p->probe;
         return;
     }
     if(auto const* c = std::get_if<action::PanicCause>(&a)) {
@@ -127,11 +128,18 @@ void App::act(WindowAction const& a) {
     }
     if(std::holds_alternative<action::Connect>(a)) {
         // the page's choice: on USB or by a search and a probe, or an address
-        auto const& chosen  = pages_.debugger;
-        auto const  connect = chosen.by == ConnectBy::address
-                              ? action::Connect{chosen.by, chosen.host, ""}
-                              : action::Connect{chosen.by, "", chosen.probe};
-        forward(WindowAction{connect});
+        auto const& [backend, by, name] = pages_.debugger.probe;
+        bool const at                   = by == ConnectBy::address;
+        if(at && pages_.debugger.host.empty()) {
+            ask(Field::host);
+            return;
+        }
+        forward(WindowAction{
+          action::Connect{.backend = backend,
+                          .by      = by,
+                          .host    = at ? pages_.debugger.host : std::string{},
+                          .probe   = at ? std::string{} : name}
+        });
         notify(fmt::format("connecting to {}", connectionText(pages_.debugger)));
         return;
     }

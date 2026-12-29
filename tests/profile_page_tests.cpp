@@ -449,8 +449,8 @@ void questions() {
     CHECK(choices.size() == 4 && choices[0].value.empty() && choices[3].value == "0 1"
             && choices[3].on && !choices[0].on,
           "the choices: the attached core, each core, both; the one now ticked");
-    CHECK(questionOf(Field::profileDuration, 0, "J-Link").title.contains("How long")
-            && questionOf(Field::profileCores, 0, "Kvasir probe")
+    CHECK(questionOf(Field::profileDuration, 0).title.contains("How long")
+            && questionOf(Field::profileCores, 0)
                  .about.contains("empty: the core the printer is attached"),
           "each question says what it asks and what empty means");
 }

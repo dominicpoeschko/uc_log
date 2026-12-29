@@ -205,9 +205,19 @@ int main(int    argc,
       }};
     reader.onEvent   = say;
     reader.probeList = {
-      {123456, "J-Link EDU Mini", "board-a",  true},
-      {654321,     "J-Link PLUS",        "",  true},
-      {111222,      "J-Link PRO",     "lab", false}
+      {123456, "J-Link EDU Mini", "board-a", true},
+      {654321, "J-Link PLUS", "", true},
+      {111222, "J-Link PRO", "lab", false},
+      {.serialNumber = 0x0BAD'F00D,
+       .product      = "Kvasir probe",
+       .nickName     = "1-4",
+       .onUsb        = true,
+       .kvasir       = true},
+      {.serialNumber = 0x5100'0001,
+       .product      = "Kvasir probe at 192.0.2.21",
+       .nickName     = "bench",
+       .onUsb        = false,
+       .kvasir       = true}
     };
 
     auto addTime = std::chrono::milliseconds{100};

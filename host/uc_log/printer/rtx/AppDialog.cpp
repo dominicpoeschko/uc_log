@@ -74,8 +74,7 @@ std::size_t App::dialogRows() const {
 
 bool App::leavesForField() const {
     auto const& d = dialogState_;
-    return d.modal == Modal::question
-        && !questionOf(d.asked, d.askedIndex, printer.tool, pages_.debugger.kvasir).firstMarked;
+    return d.modal == Modal::question && !questionOf(d.asked, d.askedIndex).firstMarked;
 }
 
 void App::fillDialog(bool again) {
@@ -131,8 +130,23 @@ void App::refreshRows(bool newText) {
             d.picks = std::move(fresh);
             break;
         }
-    case Modal::question: d.choices = choicesFor(text); break;
-    case Modal::none:     break;
+    case Modal::question:
+        {
+            auto fresh = choicesFor(text);
+            // the list is made anew while it is open (the probes): the mark stays on its row, by what the row is, and
+            // goes with it
+            if(!newText && d.cursor.marked && *d.cursor.marked < d.choices.size()) {
+                auto const at
+                  = std::ranges::find(fresh, d.choices[*d.cursor.marked].value, &Choice::value);
+                d.cursor.marked
+                  = at == fresh.end()
+                    ? std::nullopt
+                    : std::optional{static_cast<std::size_t>(std::distance(fresh.begin(), at))};
+            }
+            d.choices = std::move(fresh);
+            break;
+        }
+    case Modal::none: break;
     }
 }
 

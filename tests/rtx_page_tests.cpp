@@ -307,66 +307,127 @@ void debuggerPage() {
     probe.product      = "J-Link";
     probe.nickName     = "left";
     probe.onUsb        = true;
-    w.app->printer.probes.push_back(probe);
+    w.app->printer.probes.probes.push_back(probe);
     w.screen->input("5");
-    CHECK(contains(w.text(), "○ not running") && contains(w.text(), "○ USB J-Link 123 \"left\""),
-          "5: the debugger, the probes on USB");
+    CHECK(contains(w.text(), "○ not running")
+            && contains(w.text(), "○ J-Link 123 \"left\" · on USB"),
+          "5: the debugger, the probes found");
     CHECK(clickText(w, "⏸ Halt") && lastAct<action::Core>(w) != nullptr
             && std::holds_alternative<target_op::Halt>(lastAct<action::Core>(w)->op),
           "halt: a core op for the printer");
     CHECK(clickText(w, "○ 1 core") && contains(w.text(), "◉ 1 core")
             && lastAct<action::Core>(w) != nullptr,
           "a reset type: chosen and set");
-    CHECK(clickText(w, "○ USB J-Link 123") && clickText(w, "⏎ Connect")
+    CHECK(clickText(w, "○ J-Link 123") && clickText(w, "⏎ Connect")
             && lastAct<action::Connect>(w) != nullptr && lastAct<action::Connect>(w)->probe == "123"
+            && lastAct<action::Connect>(w)->backend == Backend::jlink
             && lastAct<action::Connect>(w)->by == ConnectBy::usb
             && lastAct<action::Connect>(w)->host.empty(),
           "a probe picked, then connect: that probe on USB");
-    CHECK(clickText(w, "✎ Name …") && contains(w.text(), "🔌 The J-Link on USB")
+    CHECK(clickText(w, "✎ Name …") && contains(w.text(), "🔌 The probe to connect to")
             && contains(w.text(), "the only J-Link on USB"),
-          "name …: the probes on USB to choose");
+          "name …: the probes to choose");
     CHECK(clickText(w, "J-Link 123 \"left\"  on USB") && !w.app->dialog->open
-            && contains(w.text(), "◉ USB J-Link 123"),
+            && contains(w.text(), "◉ J-Link 123"),
           "a click on one: that probe");
-    CHECK(clickText(w, "○ IP") && clickText(w, "✎ Address …"), "IP: its host asked for");
+    CHECK(clickText(w, "✎ Address …") && contains(w.text(), "🌐 The J-Link at an address"),
+          "an address asked for");
     w.screen->input("192.0.2.7\r");
-    CHECK(clickText(w, "⏎ Connect") && lastAct<action::Connect>(w) != nullptr
+    CHECK(contains(w.text(), "→ the J-Link at 192.0.2.7") && clickText(w, "⏎ Connect")
             && lastAct<action::Connect>(w)->by == ConnectBy::address
-            && lastAct<action::Connect>(w)->host == "192.0.2.7",
-          "connect over IP");
+            && lastAct<action::Connect>(w)->host == "192.0.2.7"
+            && lastAct<action::Connect>(w)->probe.empty(),
+          "connect to it");
 }
 
-// --backend probe: the page starts on the way the printer was started with, and every way reaches the printer
-void debuggerPageOfAProbe() {
+// from a J-Link to a Kvasir probe and back, by a row and by a name; the page is the same whatever the printer is on
+void debuggerPageBothKinds() {
     Window w{10};
-    w.resize(140, 40);
-    TargetPort::Probe probe;
-    probe.serialNumber = 0x0BAD'F00D;
-    probe.product      = "Kvasir probe";
-    probe.onUsb        = true;
-    probe.kvasir       = true;
-    w.app->printer.probes.push_back(probe);
-    w.app->setConnection({.by = ConnectBy::usb, .host = {}, .probe = "0BADF00D"}, true);
+    w.resize(140, 50);
+    w.app->printer.probes.probes = {
+      {        .serialNumber = 123,
+       .product      = "J-Link",
+       .nickName     = "left",
+       .onUsb        = true,
+       .kvasir       = false},
+      {.serialNumber = 0x0BAD'F00D,
+       .product      = "Kvasir probe",
+       .nickName     = "1-4",
+       .onUsb        = true,
+       .kvasir       = true },
+      {.serialNumber = 0x5100'0001,
+       .product      = "Kvasir probe at 192.0.2.21",
+       .nickName     = "bench",
+       .onUsb        = false,
+       .kvasir       = true }
+    };
+    w.app->setConnection(
+      {.backend = Backend::probe, .by = ConnectBy::usb, .host = {}, .probe = "0BADF00D"});
     w.screen->input("5");
-    CHECK(contains(w.text(), "◉ USB") && contains(w.text(), "the Kvasir probe 0BADF00D on USB"),
-          "started with --usb_probe: USB is the way, and the probe is named");
+    CHECK(contains(w.text(), "→ the Kvasir probe 0BADF00D on USB")
+            && contains(w.text(), "◉ Kvasir probe 0BADF00D") && contains(w.text(), "○ J-Link 123"),
+          "started with --usb_probe: that probe is chosen, the J-Link is there too");
     CHECK(clickText(w, "⏎ Connect") && lastAct<action::Connect>(w) != nullptr
+            && lastAct<action::Connect>(w)->backend == Backend::probe
             && lastAct<action::Connect>(w)->by == ConnectBy::usb
             && lastAct<action::Connect>(w)->probe == "0BADF00D",
           "connect: on USB again, no search");
-    CHECK(clickText(w, "✎ Name …") && contains(w.text(), "🔌 The Kvasir probe on USB"),
-          "name …: asks for one on USB");
-    CHECK(clickText(w, "Kvasir probe 0BADF00D  on USB") && !w.app->dialog->open
-            && contains(w.text(), "◉ USB Kvasir probe 0BADF00D"),
-          "an answer keeps the way");
-    CHECK(clickText(w, "○ search") && clickText(w, "⏎ Connect")
-            && lastAct<action::Connect>(w)->by == ConnectBy::search
-            && lastAct<action::Connect>(w)->probe == "0BADF00D",
-          "a search for the same probe: a way of its own");
-    CHECK(clickText(w, "○ USB") && clickText(w, "✎ Name …"), "back on USB, a name asked for");
+    CHECK(clickText(w, "○ J-Link 123") && clickText(w, "⏎ Connect")
+            && lastAct<action::Connect>(w)->backend == Backend::jlink
+            && lastAct<action::Connect>(w)->probe == "123",
+          "the J-Link's row: over to it");
+    CHECK(clickText(w, "✎ Name …"), "a name asked for");
     w.screen->input("bench\r");
+    CHECK(!w.app->dialog->open && clickText(w, "⏎ Connect")
+            && lastAct<action::Connect>(w)->backend == Backend::probe
+            && lastAct<action::Connect>(w)->by == ConnectBy::search
+            && lastAct<action::Connect>(w)->probe == "51000001",
+          "a Kvasir probe's name typed: that kind, by a search");
+    CHECK(clickText(w, "○ the only Kvasir probe on USB") && clickText(w, "✎ Name …"),
+          "on USB, a name asked for");
+    w.screen->input("nobody\r");
     CHECK(w.app->dialog->open && contains(w.text(), "not a serial number"),
-          "on USB a name is no answer: the serial number is asked for");
+          "there a name is no answer: the serial number is asked for");
+    w.screen->input("\x1b");
+
+    // the list is made anew while its rows are shown: the mark goes with its row
+    CHECK(clickText(w, "✎ Name …"), "a name asked for");
+    w.screen->input("\x1b[B\x1b[B\x1b[B");   // down: "any", J-Link 123, 0BADF00D
+    auto probes = w.app->printer.probes.probes;
+    std::ranges::reverse(probes);
+    w.app->printer.probes.probes = probes;
+    w.resize(140, 51);
+    w.screen->input("\r");
+    CHECK(clickText(w, "⏎ Connect") && lastAct<action::Connect>(w)->probe == "0BADF00D",
+          "what was marked is taken, not what stands there now");
+    CHECK(clickText(w, "✎ Name …"), "again");
+    w.screen->input("\x1b[B\x1b[B\x1b[B");
+    w.app->printer.probes.probes.erase(w.app->printer.probes.probes.begin() + 1);
+    w.resize(140, 50);
+    w.screen->input("\r");
+    CHECK(clickText(w, "⏎ Connect") && lastAct<action::Connect>(w)->probe != "51000001"
+            && lastAct<action::Connect>(w)->probe != "123",
+          "a marked probe that is gone: no other one in its place");
+
+    w.app->printer.kvasirRefused = "another chip";
+    CHECK(clickText(w, "○ J-Link 123") && clickText(w, "✎ Name …"), "a kind that cannot be used");
+    w.screen->input("bench\r");
+    CHECK(w.app->dialog->open && contains(w.text(), "another chip"), "is no answer, and why");
+}
+
+// while the page is shown the Kvasir probes are looked for every probesEvery; on another page never
+void probesLookedFor() {
+    using std::chrono::steady_clock;
+    Window     w{10};
+    auto const at    = steady_clock::time_point{} + std::chrono::hours{1};
+    auto const every = rtx::App::probesEvery;
+    CHECK(!w.app->probesDue(at) && !w.app->probesDue(at + 10 * every), "the log is shown: never");
+    w.screen->input("5");
+    CHECK(lastAct<action::ListProbes>(w) != nullptr, "the page opens: both kinds listed");
+    CHECK(!w.app->probesDue(at), "nothing more at once");
+    CHECK(!w.app->probesDue(at + every - std::chrono::seconds{1}) && w.app->probesDue(at + every),
+          "again after a while");
+    CHECK(!w.app->probesDue(at + every) && w.app->probesDue(at + 2 * every), "and again");
 }
 
 void healthPage() {
@@ -555,19 +616,20 @@ int main(int    argc,
     return uc_log::test::run(argc,
                              argv,
                              {
-                               {       "messagesPanel",        messagesPanel},
-                               {      "helpAndDetails",       helpAndDetails},
-                               {         "filterPanel",          filterPanel},
-                               {   "filterFromTheLine",    filterFromTheLine},
-                               {        "metricsPanel",         metricsPanel},
-                               {  "metricsWindowGrows",   metricsWindowGrows},
-                               { "metricsTableScrolls",  metricsTableScrolls},
-                               {        "settingsPage",         settingsPage},
-                               {      "markerSwitches",       markerSwitches},
-                               {        "debuggerPage",         debuggerPage},
-                               {"debuggerPageOfAProbe", debuggerPageOfAProbe},
-                               {          "healthPage",           healthPage},
-                               {        "inspectPages",         inspectPages},
-                               {         "profilePage",          profilePage}
+                               {        "messagesPanel",         messagesPanel},
+                               {       "helpAndDetails",        helpAndDetails},
+                               {          "filterPanel",           filterPanel},
+                               {    "filterFromTheLine",     filterFromTheLine},
+                               {         "metricsPanel",          metricsPanel},
+                               {   "metricsWindowGrows",    metricsWindowGrows},
+                               {  "metricsTableScrolls",   metricsTableScrolls},
+                               {         "settingsPage",          settingsPage},
+                               {       "markerSwitches",        markerSwitches},
+                               {         "debuggerPage",          debuggerPage},
+                               {"debuggerPageBothKinds", debuggerPageBothKinds},
+                               {      "probesLookedFor",       probesLookedFor},
+                               {           "healthPage",            healthPage},
+                               {         "inspectPages",          inspectPages},
+                               {          "profilePage",           profilePage}
     });
 }

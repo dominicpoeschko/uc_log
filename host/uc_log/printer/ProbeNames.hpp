@@ -1,16 +1,20 @@
 #pragma once
 
 // A probe in a list, as the window shows and names it - the debugger page (PrinterPages.hpp) and the question for a
-// probe's name (Questions.hpp) alike: which of the probes found a way reaches, and by what name one is asked for.
+// probe's name (Questions.hpp) alike: how a probe of either kind is written in a row, by what name one is asked for,
+// and which one a name means.
 
 #include "uc_log/printer/ProbeInUse.hpp"
 #include "uc_log/printer/TargetPort.hpp"
 #include "uc_log/probe/Usb.hpp"
 
 #include <cstdint>
+#include <expected>
 #include <fmt/format.h>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace uc_log::printer {
 
@@ -21,12 +25,15 @@ inline std::string serialText(std::uint32_t serial,
     return kvasir ? fmt::format("{:08X}", serial) : fmt::format("{}", serial);
 }
 
-/// Whether a printer on the backend of `kvasir` reaches `probe` by `way`. A J-Link's way is not looked at: one on the
-/// network that answered is in the list as well.
-inline bool reachedBy(TargetPort::Probe const& probe,
-                      bool                     kvasir,
-                      ConnectBy                way) {
-    return probe.kvasir == kvasir && (!kvasir || probe.onUsb == (way == ConnectBy::usb));
+/// A probe of the list as the one chosen, by its serial number - or by its name where a search's answer did not tell
+/// the serial number (a probe of another version). A J-Link on the network is reached as one on USB is:
+/// its DLL looks for the serial number on both.
+inline ProbePick pickOf(TargetPort::Probe const& probe) {
+    return {.backend = probe.kvasir ? Backend::probe : Backend::jlink,
+            .by      = probe.kvasir && !probe.onUsb ? ConnectBy::search : ConnectBy::usb,
+            .name    = probe.kvasir && !probe.onUsb && probe.serialNumber == 0
+                       ? probe.nickName
+                       : serialText(probe.serialNumber, probe.kvasir)};
 }
 
 /// Whether `name` asks for `probe`: its serial number, or its nickname - but on USB a Kvasir probe has none (what
@@ -43,12 +50,66 @@ inline bool asksFor(std::string_view         name,
         && (name == probe.nickName || name == serialText(probe.serialNumber, false));
 }
 
+/// Whether `now` is `probe`: its kind, the way it is reached by, and a name of it.
+inline bool chosen(ProbePick const&         now,
+                   TargetPort::Probe const& probe) {
+    auto const its = pickOf(probe);
+    return now.backend == its.backend && now.by == its.by && asksFor(now.name, probe);
+}
+
 /// What stands for no name: the only probe the way reaches.
-inline std::string_view anyProbeText(bool      kvasir,
+inline std::string_view anyProbeText(Backend   backend,
                                      ConnectBy way) {
-    if(!kvasir) { return "the only J-Link on USB"; }
+    if(backend == Backend::jlink) { return "the only J-Link on USB"; }
     return way == ConnectBy::usb ? "the only Kvasir probe on USB"
-                                 : "the only Kvasir probe that answers";
+                                 : "the only Kvasir probe that answers a search";
+}
+
+/// A probe of the list in a row: "J-Link 123 \"left\"", "Kvasir probe at 192.0.2.7 00C0FFEE \"bench\"".
+inline std::string rowText(TargetPort::Probe const& probe) {
+    auto text
+      = fmt::format("{} {}",
+                    probe.product.empty() ? nameOf(probe.kvasir ? Backend::probe : Backend::jlink)
+                                          : std::string_view{probe.product},
+                    serialText(probe.serialNumber, probe.kvasir));
+    if(!probe.nickName.empty()) { text += fmt::format(" \"{}\"", probe.nickName); }
+    return text;
+}
+
+/// Where the probe of a row is.
+inline std::string_view whereText(TargetPort::Probe const& probe) {
+    return probe.onUsb ? "on USB" : "on the network";
+}
+
+/// The probe `text` names, typed or chosen from the list (a row's own text, rowText): one of `probes`, the way it was
+/// chosen by (`now`) first where a name fits several. A name none of them has: tried `now`'s way - the probe may answer
+/// later -, a Kvasir probe on USB by its serial number alone. Empty: the only one there. The error: why it is no name.
+inline std::expected<ProbePick,
+                     std::string>
+probeNamed(std::string_view                      text,
+           std::vector<TargetPort::Probe> const& probes,
+           ProbePick const&                      now) {
+    std::optional<ProbePick> found;
+    for(auto const& p : probes) {
+        auto pick = pickOf(p);
+        if(text == rowText(p)) { return pick; }
+        if(!asksFor(text, p)) { continue; }
+        bool const sameWay = pick.backend == now.backend && pick.by == now.by;
+        if(!found || sameWay) { found = pick; }
+    }
+    if(found) { return *found; }
+    // (from an address the way back to a name is each kind's usual one)
+    auto const by = now.by != ConnectBy::address  ? now.by
+                  : now.backend == Backend::probe ? ConnectBy::search
+                                                  : ConnectBy::usb;
+    if(now.backend == Backend::probe && by == ConnectBy::usb && !text.empty()
+       && !uc_log::probe::usb::serialOf(text))
+    {
+        return std::unexpected{
+          fmt::format("no probe of the list, and not a serial number (8 hexadecimal digits): {:?}",
+                      text)};
+    }
+    return ProbePick{.backend = now.backend, .by = by, .name = std::string{text}};
 }
 
 }   // namespace uc_log::printer

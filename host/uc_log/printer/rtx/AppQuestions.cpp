@@ -5,7 +5,6 @@
 
 #include "uc_log/printer/FilterFile.hpp"
 #include "uc_log/printer/TargetTime.hpp"
-#include "uc_log/probe/Usb.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -27,9 +26,8 @@ namespace uc_log::printer::rtx {
 
 void App::ask(Field       field,
               std::size_t index) {
-    auto const q
-      = questionOf(field, index, printer.tool, pages_.debugger.kvasir, pages_.debugger.by);
-    auto& d      = dialogState_;
+    auto const q = questionOf(field, index, pages_.debugger.probe.backend);
+    auto&      d = dialogState_;
     d.modal      = Modal::question;
     d.asked      = field;
     d.askedIndex = index;
@@ -80,7 +78,7 @@ std::string App::valueOf(Field       field,
             if(d.ordinal == index) { return std::to_string(static_cast<unsigned>(d.port)); }
         }
         return {};
-    case Field::probe:        return pages_.debugger.probe;
+    case Field::probe:        return pages_.debugger.probe.name;
     case Field::host:         return pages_.debugger.host;
     case Field::noLogTimeout: return std::to_string(pages_.debugger.noLogTimeout);
     case Field::traceRows:    return std::to_string(pages_.trace.rows);
@@ -124,10 +122,9 @@ std::vector<Choice> App::choicesFor(std::string const& text) {
         out = addressChoices(dialogState_.addresses, printer.model.bindAddress);
         break;
     case Field::probe:
-        out = probeChoices(printer.probes,
-                           pages_.debugger.probe,
-                           pages_.debugger.kvasir,
-                           pages_.debugger.by);
+        out = probeChoices(printer.probes.probes, pages_.debugger.probe, [this](Backend kind) {
+            return refusedOf(kind);
+        });
         break;
     case Field::noLogTimeout:
         out = numberChoices({1, 2, 5, 10, 30, 60}, pages_.debugger.noLogTimeout, "s");
@@ -281,19 +278,18 @@ bool App::answer(std::string const& text) {
         });
         break;
     case Field::probe:
-        // asked on USB or for a search: that way stays
-        if(pages_.debugger.kvasir && pages_.debugger.by == ConnectBy::usb && !text.empty()
-           && !uc_log::probe::usb::serialOf(text))
         {
-            return wrong(fmt::format("not a serial number (8 hexadecimal digits): {:?}", text));
+            auto const named = probeNamed(text, printer.probes.probes, pages_.debugger.probe);
+            if(!named) { return wrong(named.error()); }
+            if(auto const& why = refusedOf(named->backend); !why.empty()) { return wrong(why); }
+            pages_.debugger.probe = *named;
+            notify("connect to use it");
+            break;
         }
-        pages_.debugger.probe = text;
-        notify("connect to use it");
-        break;
     case Field::host:
         if(text.empty()) { return wrong("an IP address or a host name"); }
-        pages_.debugger.host = text;
-        pages_.debugger.by   = ConnectBy::address;
+        pages_.debugger.host     = text;
+        pages_.debugger.probe.by = ConnectBy::address;
         notify("connect to use it");
         break;
     case Field::noLogTimeout:

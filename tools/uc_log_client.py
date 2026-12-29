@@ -221,13 +221,20 @@ def req_sample(duration_ms: int, cores: list[int] | None = None, top: int | None
     return req
 
 
-def req_reset(line: bool = False) -> dict:
-    """line: through the probe's reset pin (a chip-level reset) instead of the target's own reset strategy"""
-    return {"cmd": "reset", "line": True} if line else {"cmd": "reset"}
+def req_reset(line: bool = False, changes: int | None = None) -> dict:
+    """line: through the probe's reset pin (a chip-level reset) instead of the target's own reset strategy. changes:
+    refused where the printer was connected to another probe since a status said this (`connection`.`changes`)"""
+    req = {"cmd": "reset"}
+    if line:
+        req["line"] = True
+    if changes is not None:
+        req["changes"] = changes
+    return req
 
 
-def req_flash() -> dict:
-    return {"cmd": "flash"}
+def req_flash(changes: int | None = None) -> dict:
+    """changes: as req_reset's"""
+    return {"cmd": "flash"} if changes is None else {"cmd": "flash", "changes": changes}
 
 
 def req_subscribe(streams: list[str], min_level: str | None = None,

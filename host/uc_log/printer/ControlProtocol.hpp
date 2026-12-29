@@ -88,12 +88,18 @@ struct Wait {
 
 /// Answered once the log runs again. `line`: through the probe's reset pin (nRESET on the chip's reset input, e.g. an
 /// RP2040/RP2350 RUN pin): a chip-level reset, where the ordinary one is the target's own reset strategy.
+/// `changes`: only while the printer's connection is still that one (Connection::changes) - what was checked by then,
+/// whose board it is, holds.
 struct Reset {
-    std::optional<bool> line;
+    std::optional<bool>          line;
+    std::optional<std::uint32_t> changes;
 };
 
 /// Downloads the printer's hex file; answered once the log runs again.
-struct Flash {};
+/// `changes`: as Reset's.
+struct Flash {
+    std::optional<std::uint32_t> changes;
+};
 
 /// Halts / resumes the core through the probe's own calls (the J-Link DLL's halt and go): a halt or resume written
 /// into DHCSR behind the probe's back hangs the J-Link DLL, so `write` refuses DHCSR. Answered with the state after.
@@ -185,6 +191,20 @@ struct FirmwareCheck {
     std::optional<std::uint32_t> build;
 };
 
+/// The probe the printer is told to connect to, as --backend, --usb_probe, --host and --probe say it - at the start
+/// they did, since then a person may have connected to another one in the window: the command line is no answer to
+/// "which probe is this printer on". `by` address: the one at `host`; else the one `probe` names, empty: the only one
+/// there.
+struct Connection {
+    Backend     backend{Backend::jlink};
+    ConnectBy   by{ConnectBy::usb};
+    std::string host{};
+    std::string probe{};
+    // how often it became another one since the printer started: 0, it is the command line's. A flash or a reset that
+    // names it (`changes`) is refused where somebody has connected the printer to another probe since.
+    std::uint32_t changes{};
+};
+
 struct StatusAnswer {
     bool          running{};   // a J-Link session is up and reading RTT
     bool          halted{};
@@ -201,9 +221,10 @@ struct StatusAnswer {
     std::uint64_t targetLost{};
     // bytes of log the printer read from the target's rings since it started (a throughput measurement's counter)
     std::uint64_t rttBytes{};
-    // how the printer reaches its target (--backend), and the probe of its last connection: its serial number (0
-    // before the first) and, where the printer knows it, the way to it, a Kvasir probe's firmware build and its SWCLK
-    // as it is now (a J-Link tells neither of the two)
+    Connection    connection{};
+    // the kind of probe in use now (connection.backend, once it is made), and the probe of its last connection: its
+    // serial number (0 before the first) and, where the printer knows it, the way to it, a Kvasir probe's firmware
+    // build and its SWCLK as it is now (a J-Link tells neither of the two)
     Backend                    backend{Backend::jlink};
     std::uint32_t              probeSerial{};
     std::optional<ProbeWay>    probeWay{};
@@ -546,6 +567,12 @@ template<>
 struct glz::meta<uc_log::printer::Backend> {
     using enum uc_log::printer::Backend;
     static constexpr auto value = glz::enumerate(jlink, probe);
+};
+
+template<>
+struct glz::meta<uc_log::printer::ConnectBy> {
+    using enum uc_log::printer::ConnectBy;
+    static constexpr auto value = glz::enumerate(usb, search, address);
 };
 
 template<>

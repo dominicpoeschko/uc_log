@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <fmt/format.h>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -43,33 +44,11 @@ struct Question {
       false};   // the first choice is marked from the start: part of a name is no answer
 };
 
-/// The question for `field` (`index`: a duplex channel's ordinal; `tool`: what the printer connects through, as the
-/// transport names itself - TargetPort::toolName; `probeBackend`: the printer reaches its target through a Kvasir debug
-/// probe, --backend probe - `by`: on USB, found by a search or at an address).
-inline Question questionOf(Field            field,
-                           std::size_t      index,
-                           std::string_view tool,
-                           bool             probeBackend = false,
-                           ConnectBy        by           = ConnectBy::search) {
-    if(probeBackend && field == Field::probe && by == ConnectBy::usb) {
-        return {
-          "🔌 The Kvasir probe on USB",
-          "its serial number, 8 hexadecimal digits; empty: the only one there - Connect uses it",
-          "serial number",
-          false};
-    }
-    if(probeBackend && field == Field::probe) {
-        return {"🔌 The Kvasir probe a search finds",
-                "its name or serial number; empty: the only one that answers - Connect uses it",
-                "name or serial number",
-                false};
-    }
-    if(probeBackend && field == Field::host) {
-        return {"🌐 The Kvasir probe at an address",
-                "its IP address or host name, or address:port - Connect uses it",
-                "e.g. 192.0.2.7",
-                false};
-    }
+/// The question for `field` (`index`: a duplex channel's ordinal; `backend`: the kind of probe an address is asked
+/// for).
+inline Question questionOf(Field       field,
+                           std::size_t index,
+                           Backend     backend = Backend::jlink) {
     switch(field) {
     case Field::search:
         return {"🔎 Search the log",
@@ -126,13 +105,16 @@ inline Question questionOf(Field            field,
                 "a port",
                 false};
     case Field::probe:
-        return {"🔌 The J-Link on USB",
-                "its serial number or nickname; empty: the only one on USB - Connect uses it",
-                "serial number or nickname",
+        return {"🔌 The probe to connect to",
+                "a J-Link's or a Kvasir probe's name or serial number (a Kvasir probe's on USB: 8 "
+                "hexadecimal digits); empty: the only one there - Connect uses it",
+                "name or serial number",
                 false};
     case Field::host:
-        return {fmt::format("🌐 The {} over IP", tool),
-                "its IP address or host name - Connect uses it",
+        return {fmt::format("🌐 The {} at an address", nameOf(backend)),
+                backend == Backend::probe
+                  ? "its IP address or host name, or address:port - Connect uses it"
+                  : "its IP address or host name - Connect uses it",
                 "e.g. 192.0.2.7",
                 false};
     case Field::noLogTimeout:
@@ -276,26 +258,25 @@ inline std::vector<Choice> addressChoices(std::vector<LocalAddress> const& own,
     return out;
 }
 
-/// The probes `by` reaches by serial number, "" the only one; `now` ticked. The J-Links on USB, or with `probeBackend`
-/// the Kvasir probes there, or those that answered a search. (A J-Link on the network is reached by --host, not from
-/// this list.)
-inline std::vector<Choice> probeChoices(std::vector<TargetPort::Probe> const& probes,
-                                        std::string_view                      now,
-                                        bool                                  probeBackend = false,
-                                        ConnectBy                             by = ConnectBy::usb) {
-    std::vector<Choice> out{
-      {"", "any", std::string{anyProbeText(probeBackend, by)}, false, now.empty()}
-    };
+/// The probes found, of both kinds, "" the only one of the kind and way chosen now; `now` ticked. A row answers with
+/// its own text (probeNamed takes it apart again: a serial number alone may be one of each kind). `refused`: why the
+/// printer cannot use a kind, said at its rows.
+inline std::vector<Choice> probeChoices(std::vector<TargetPort::Probe> const&      probes,
+                                        ProbePick const&                           now,
+                                        std::function<std::string(Backend)> const& refused = {}) {
+    std::vector<Choice> out;
+    if(now.by != ConnectBy::address) {
+        out.push_back(
+          {"", "any", std::string{anyProbeText(now.backend, now.by)}, false, now.name.empty()});
+    }
     for(auto const& p : probes) {
-        if(!reachedBy(p, probeBackend, by) || (!p.onUsb && !p.kvasir)) { continue; }
-        auto const serial = serialText(p.serialNumber, p.kvasir);
-        out.push_back({serial,
-                       p.nickName.empty()
-                         ? fmt::format("{} {}", p.product, serial)
-                         : fmt::format("{} {} \"{}\"", p.product, serial, p.nickName),
-                       p.onUsb ? "on USB" : "on the network",
-                       false,
-                       asksFor(now, p)});
+        auto const why = refused ? refused(pickOf(p).backend) : std::string{};
+        out.push_back(
+          {rowText(p),
+           rowText(p),
+           why.empty() ? std::string{whereText(p)} : fmt::format("{} - {}", whereText(p), why),
+           false,
+           chosen(now, p)});
     }
     return out;
 }

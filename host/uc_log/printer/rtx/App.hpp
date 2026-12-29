@@ -159,15 +159,29 @@ public:
                                                      : std::nullopt;
     }
 
-    /// The connection the printer was started with (--host, --probe, --usb_probe, and whether --backend probe): the
-    /// debugger page's first choice.
-    void setConnection(TargetPort::ConnectionSettings const& settings,
-                       bool                                  probeBackend) {
-        pages_.debugger.by     = settings.by;
-        pages_.debugger.kvasir = probeBackend;
-        pages_.debugger.host   = settings.host;
-        pages_.debugger.probe  = settings.probe;
+    /// The connection the printer was started with (--backend, --host, --probe, --usb_probe): the debugger page's
+    /// first choice.
+    void setConnection(TargetPort::ConnectionSettings const& settings) {
+        pages_.debugger.host = settings.host;
+        pages_.debugger.probe
+          = {.backend = settings.backend, .by = settings.by, .name = settings.probe};
     }
+
+    /// While the debugger page is shown its Kvasir probes are looked for again and again: true once every
+    /// probesEvery (`now`: the window's clock). Not the J-Links: a look for them holds the log up.
+    [[nodiscard]] bool probesDue(std::chrono::steady_clock::time_point now) {
+        if(panel_ != Tab::debugger) {
+            pages_.probesLooked.reset();
+            return false;
+        }
+        // (the first look, both kinds, is the page's own as it opens for the first time)
+        if(!pages_.probesLooked) { pages_.probesLooked = now; }
+        if(now - *pages_.probesLooked < probesEvery) { return false; }
+        pages_.probesLooked = now;
+        return true;
+    }
+
+    static constexpr std::chrono::seconds probesEvery{5};
 
     bool OnEvent(::rtxui::Event event) override;
 
@@ -249,6 +263,8 @@ private:
         std::string           metricFilter;    // the words a metric of the table holds
         std::set<std::string> foldedScopes;    // the table's scopes shown as one row
         bool                  probesAsked{false};   // the debugger page listed the probes once
+        std::optional<std::chrono::steady_clock::time_point>
+          probesLooked{};   // probesDue, while the debugger page is shown
         // the profile page: what the next start samples, the result's view shown, the table's first row shown and
         // how many rows the last fill showed (PgUp, PgDn)
         target_op::ProfileStart profileRequest{.cores = 0, .duration = profileTimeFirst};
@@ -319,7 +335,13 @@ private:
     void showLogHead();   // the log's head: what it shows, its tools
 
     // ---- AppPages.cpp, AppMetrics.cpp
-    void               showPage();            // a page of boxes
+    void showPage();   // a page of boxes
+
+    // why the printer cannot use a probe of that kind; empty: it can
+    [[nodiscard]] std::string const& refusedOf(Backend kind) const UC_LOG_LIFETIMEBOUND {
+        return kind == Backend::probe ? printer.kvasirRefused : printer.jlinkRefused;
+    }
+
     [[nodiscard]] Page printerPage() const;   // settings, debugger, health, inspect
     [[nodiscard]] PageForm<std::function<void()>> metricsForm();
     [[nodiscard]] std::string metricsWhat() const;   // the head's: "100 in 10 groups"

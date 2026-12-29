@@ -411,7 +411,10 @@ BasicRttReader<TransportT>::BasicRttReader(uc_log::printer::ReaderConnection con
       imageSource,
       readerOptions,
       [this](TransportT& jlink) { return healthBeforeFlashWait(jlink); })}
-  , thread{[this](std::stop_token const& stoken) { run(stoken); }} {
+  , thread{[this](std::stop_token const& stoken) {
+      parts_->ops.resetType = readerOptions.resetType;
+      run(stoken);
+  }} {
     static_assert(busyHaltPoll + std::chrono::milliseconds{30}
                   < uc_log::printer::RttChannel::frameTimeout);
 }
@@ -419,6 +422,28 @@ BasicRttReader<TransportT>::BasicRttReader(uc_log::printer::ReaderConnection con
 // out of line: Parts is complete only here
 template<typename TransportT>
 BasicRttReader<TransportT>::~BasicRttReader() = default;
+
+template<typename TransportT>
+auto BasicRttReader<TransportT>::leave() -> void {
+    if(!thread.joinable()) { return; }
+    thread.request_stop();
+    thread.join();
+    // (who waits for one is told; the window's own nobody waits for)
+    bool const flash = flashFlag.exchange(false);
+    bool const reset = targetResetFlag.exchange(false);
+    if(flash || reset) { sayToolError(droppedMessage); }
+    if constexpr(requires { pumpResume_.closed; }) {
+        if(pumpResume_.token != 0 && (!pumpResume_.closed || pumpResume_.paused)) {
+            sayToolError(
+              fmt::format("the connection to the {} was not up at the end: log lines it read for "
+                          "this printer since are not taken",
+                          TransportT::toolName));
+        }
+    }
+    // the reader thread's from here on: what it kept of the probe's stream is this one's
+    closePlace(nullptr, std::stop_token{});
+    forgetPlace();
+}
 
 template<typename TransportT>
 auto BasicRttReader<TransportT>::say(std::string_view text) const -> void {
@@ -568,7 +593,7 @@ auto BasicRttReader<TransportT>::awaitControlBlockAfterReset(TransportT&        
             auto const action
               = health_.checkWhileWaiting(jlink, waitStart, parts_->ops.haltRequested);
             if(action == Health::Action::printerReset) {
-                targetResetFlag = true;
+                askAgain(targetResetFlag);
                 break;
             }
             if(action == Health::Action::recovered || action == Health::Action::resetLine) {
@@ -600,8 +625,9 @@ auto BasicRttReader<TransportT>::awaitControlBlockAfterReset(TransportT&        
 template<typename TransportT>
 auto BasicRttReader<TransportT>::serviceProbeListRequest() -> void {
     if(!probeListRequest.exchange(false)) { return; }
+    ProbeList list;
     try {
-        std::vector<Probe> found;
+        auto& found = list.probes;
         for(auto const& p : TransportT::listProbes()) {
             Probe listed{p.serialNumber, p.product, p.nickName, p.onUsb};
             // only a transport that finds Kvasir probes says which are; a J-Link's list holds none
@@ -612,14 +638,16 @@ auto BasicRttReader<TransportT>::serviceProbeListRequest() -> void {
                             found.size(),
                             TransportT::toolName,
                             found.size() == 1 ? "" : "s"));
-        {
-            std::scoped_lock<std::mutex> lock{probesMutex};
-            probes_ = std::move(found);
-        }
-        probesVersion_.fetch_add(1, std::memory_order_release);
     } catch(std::exception const& e) {
-        sayToolError(fmt::format("listing the {}s failed: {}", TransportT::toolName, e.what()));
+        auto why = fmt::format("listing the {}s failed: {}", TransportT::toolName, e.what());
+        sayToolError(why);
+        list = {.probes = {}, .notes = {std::move(why)}};
     }
+    {
+        std::scoped_lock<std::mutex> lock{probesMutex};
+        probes_ = std::move(list);
+    }
+    probesVersion_.fetch_add(1, std::memory_order_release);
 }
 
 template<typename TransportT>
@@ -786,7 +814,7 @@ template<typename TransportT>
 auto BasicRttReader<TransportT>::healthBeforeFlashWait(TransportT& jlink) -> bool {
     auto const action = health_.checkWhileWaiting(jlink, Clock::now(), parts_->ops.haltRequested);
     if(action == Health::Action::printerReset) {
-        targetResetFlag = true;
+        askAgain(targetResetFlag);
         return true;
     }
     if(action != Health::Action::none) {
@@ -906,6 +934,8 @@ auto BasicRttReader<TransportT>::run(std::stop_token const& stoken) -> void {
                              connection(stoken),
                              [this](std::string_view m) { sayTool(m); },
                              [this](std::string_view m) { sayToolError(m); }};
+            // another connection asked for while this one was made: nothing of what is asked since is this probe's
+            if(connectionPending()) { continue; }
             noteProbe(jlink);
             takeFreeings();
             countOnFromBefore(jlink);
@@ -969,8 +999,8 @@ auto BasicRttReader<TransportT>::run(std::stop_token const& stoken) -> void {
 template<typename TransportT>
 auto BasicRttReader<TransportT>::afterRecovery(typename Health::Action action) -> void {
     if(action == Health::Action::resetLine) {
-        resetPinOnce_   = true;
-        targetResetFlag = true;
+        resetPinOnce_ = true;
+        askAgain(targetResetFlag);
         return;
     }
     if(action == Health::Action::recovered) { offProbeOnce_ = true; }
@@ -992,8 +1022,8 @@ auto BasicRttReader<TransportT>::escalateSilentTarget(std::string_view what) -> 
         sayError(fmt::format("{} after {} new connections: resetting it through its reset line",
                              what,
                              n - 1));
-        resetPinOnce_   = true;
-        targetResetFlag = true;
+        resetPinOnce_ = true;
+        askAgain(targetResetFlag);
     } else {
         sayError(
           fmt::format("{} after a reset through its reset line: power-cycle it (unplug its USB) - "
@@ -1004,9 +1034,18 @@ auto BasicRttReader<TransportT>::escalateSilentTarget(std::string_view what) -> 
 
 template<typename TransportT>
 auto BasicRttReader<TransportT>::takePendingConnection() -> void {
+    // first: a connection asked for behind the look below sets it again, and ends the one made now
+    jlinkResetFlag = false;
+    bool dropped   = false;
     {
         std::scoped_lock<std::mutex> lock{connectionMutex};
         if(pendingConnection) {
+            // the other probe has a history of its own
+            flashAttempt         = 0;
+            silentConnections_   = 0;
+            resetPinOnce_        = false;
+            offProbeOnce_        = false;
+            dropped              = std::exchange(requestDropped_, false);
             bool const atAddress = pendingConnection->by == uc_log::printer::ConnectBy::address;
             host                 = atAddress ? std::move(pendingConnection->host) : std::string{};
             probe                = atAddress ? std::string{} : std::move(pendingConnection->probe);
@@ -1014,9 +1053,27 @@ auto BasicRttReader<TransportT>::takePendingConnection() -> void {
             pendingConnection.reset();
         }
     }
+    if(dropped) { sayToolError(droppedMessage); }
     if(readerOptions.beforeConnect) { readerOptions.beforeConnect(); }
-    jlinkResetFlag = false;
     serviceProbeListRequest();
+}
+
+template<typename TransportT>
+auto BasicRttReader<TransportT>::connectionPending() const -> bool {
+    std::scoped_lock<std::mutex> const lock{connectionMutex};
+    return pendingConnection.has_value();
+}
+
+template<typename TransportT>
+auto BasicRttReader<TransportT>::askAgain(std::atomic<bool>& request) -> void {
+    std::scoped_lock<std::mutex> const lock{connectionMutex};
+    if(!pendingConnection) { request = true; }
+}
+
+template<typename TransportT>
+auto BasicRttReader<TransportT>::take(std::atomic<bool>& request) -> bool {
+    std::scoped_lock<std::mutex> const lock{connectionMutex};
+    return !pendingConnection && request.exchange(false);
 }
 
 template<typename TransportT>
@@ -1033,8 +1090,8 @@ auto BasicRttReader<TransportT>::noteProbe(TransportT& jlink) -> void {
             now.way = ProbeWay::usb;
         }
     }
-    std::scoped_lock<std::mutex> const lock{probeInUseMutex_};
-    probeInUse_ = std::move(now);
+    std::scoped_lock<std::mutex, std::mutex> const lock{connectionMutex, probeInUseMutex_};
+    if(!pendingConnection) { probeInUse_ = std::move(now); }
 }
 
 template<typename TransportT>
@@ -1149,11 +1206,14 @@ template<typename TransportT>
 auto BasicRttReader<TransportT>::serviceFlashAndReset(TransportT& jlink) -> bool {
     if(flashFlag.load() || targetResetFlag.load()) { parts_->boots.beforeReplacing(jlink); }
     bool restart = false;
-    if(flashFlag.exchange(false)) {
+    bool started
+      = false;   // the reset behind a download belongs to it, whatever is asked meanwhile
+    if(take(flashFlag)) {
         flashesSeen_ = flashesAsked_;
         restart      = flashTarget(jlink);
+        started      = !isRamImage();
     }
-    if(targetResetFlag.exchange(false)) { restart = resetTargetNow(jlink) || restart; }
+    if(take(targetResetFlag) || started) { restart = resetTargetNow(jlink) || restart; }
     return restart;
 }
 
@@ -1182,7 +1242,7 @@ auto BasicRttReader<TransportT>::flashTarget(TransportT& jlink) -> bool {
         // ("RAMCode did not respond") until the package's recovery has run: run it and download again, not
         // counted as an attempt
         if(!ramImage && health_.recoverStalledFlash(jlink, e.what())) {
-            flashFlag = true;
+            askAgain(flashFlag);
             throw;
         }
         // a J-Link with a second client fails about every other download; a flash interface stuck where no
@@ -1192,7 +1252,7 @@ auto BasicRttReader<TransportT>::flashTarget(TransportT& jlink) -> bool {
             setOutcome(flashOutcome_, std::string{e.what()}, sessionCount());
         } else {
             if(!ramImage) { prepareRetry(jlink, e.what()); }
-            flashFlag = true;
+            askAgain(flashFlag);
         }
         throw;
     }
@@ -1211,7 +1271,6 @@ auto BasicRttReader<TransportT>::flashTarget(TransportT& jlink) -> bool {
     forgetPlace();
     flashing_                 = false;
     parts_->ops.haltRequested = false;   // the image starts anew
-    if(!ramImage) { targetResetFlag = true; }
     setOutcome(flashOutcome_, std::string{}, sessionCount());
     return true;
 }
@@ -1266,7 +1325,7 @@ auto BasicRttReader<TransportT>::resetTargetNow(TransportT& jlink) -> bool {
                 jlink.setResetType(parts_->ops.resetType.load(std::memory_order_relaxed));
                 resetLineRequested_ = true;   // retried as asked
             }
-            targetResetFlag = true;
+            askAgain(targetResetFlag);
             throw;
         }
         if(line && ramImage) {
@@ -1682,7 +1741,7 @@ auto BasicRttReader<TransportT>::checkQuietTarget(Session& s) -> std::optional<S
     s.nextStallCheck  = Clock::now() + stallCheckAfter;
     auto const action = health_.checkQuietSession(s.jlink, s.lastMessage);
     if(action == Health::Action::printerReset) {
-        targetResetFlag = true;   // the printer's ordinary reset: the rings are drained first
+        askAgain(targetResetFlag);   // the printer's ordinary reset: the rings are drained first
         return SessionEnd::stopOrReplace;
     }
     if(action == Health::Action::recovered || action == Health::Action::resetLine) {
@@ -1820,6 +1879,10 @@ template<typename TransportT>
 auto BasicRttReader<TransportT>::accessTarget(std::span<TargetOp const> ops,
                                               std::chrono::milliseconds timeout) -> TargetResult {
     if(pausedForReset_) { return std::unexpected{std::string{pausedMessage}}; }
+    if(connectionPending()) {
+        return std::unexpected{std::string{
+          "the printer connects to another debug probe: ask again once it is connected"}};
+    }
     return parts_->ops.access(ops, timeout);
 }
 
@@ -1907,19 +1970,25 @@ auto BasicRttReader<TransportT>::resetAndWait(std::chrono::milliseconds    timeo
 template<typename TransportT>
 auto BasicRttReader<TransportT>::setConnection(ConnectionSettings settings) -> void {
     {
-        std::scoped_lock<std::mutex> lock{connectionMutex};
+        std::scoped_lock<std::mutex, std::mutex> const lock{connectionMutex, probeInUseMutex_};
         pendingConnection = std::move(settings);
+        // what waits is meant for the board in use until now, what is asked from here on for the next one's
+        bool const flash    = flashFlag.exchange(false);
+        bool const reset    = targetResetFlag.exchange(false);
+        resetLineRequested_ = false;
+        requestDropped_     = requestDropped_ || flash || reset;
+        probeInUse_.reset();
     }
     jlinkResetFlag = true;
 }
 
 template<typename TransportT>
-auto BasicRttReader<TransportT>::refreshProbes() -> void {
+auto BasicRttReader<TransportT>::refreshProbes(ProbeKinds /*kinds*/) -> void {
     probeListRequest = true;
 }
 
 template<typename TransportT>
-auto BasicRttReader<TransportT>::getProbes() const -> std::vector<Probe> {
+auto BasicRttReader<TransportT>::getProbes() const -> ProbeList {
     std::scoped_lock<std::mutex> lock{probesMutex};
     return probes_;
 }

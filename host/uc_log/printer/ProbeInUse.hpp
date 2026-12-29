@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace uc_log::printer {
 
@@ -16,9 +17,23 @@ enum class Backend : std::uint8_t {
     probe    // a Kvasir debug probe, over the network or on USB
 };
 
+/// What a person calls a probe of that kind, as its transport does (toolName).
+constexpr std::string_view nameOf(Backend backend) {
+    return backend == Backend::probe ? "Kvasir probe" : "J-Link";
+}
+
 /// How the probe is chosen: the one on USB, the one a search on the network finds (a Kvasir probe's way alone), or
 /// the one at an address.
 enum class ConnectBy : std::uint8_t { usb, search, address };
+
+/// The probe a person chose: its kind, the way to it and its name there ("": the only one).
+struct ProbePick {
+    Backend     backend{Backend::jlink};
+    ConnectBy   by{ConnectBy::usb};
+    std::string name{};
+
+    bool operator==(ProbePick const&) const = default;
+};
 
 /// The way to a probe.
 enum class ProbeWay : std::uint8_t { usb, network };
@@ -33,6 +48,7 @@ struct Kilohertz {
 
 /// The probe of the printer's last connection, as the transport tells it.
 struct ProbeInUse {
+    Backend       backend{Backend::jlink};
     std::uint32_t serial{};
     /// nullopt: not known (a J-Link named by --probe: its DLL looks for it on USB and on the network)
     std::optional<ProbeWay> way{};

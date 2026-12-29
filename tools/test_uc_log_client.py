@@ -64,6 +64,7 @@ BUILT = {
     "write_registers": kb.req_write_registers([(0, 7), (15, 0x10002000)]),
     "write_registers_bad": kb.req_write_registers([(19, 0)]),
     "flash": kb.req_flash(),
+    "flash_connected_elsewhere": kb.req_flash(changes=7),
     "write_two": kb.req_write([(0x5000000C, 0), (0x50000010, 0x12345678)]),
     "write_nothing": kb.req_write([]),
     "write_unaligned": kb.req_write([(0x5000000E, 0)]),

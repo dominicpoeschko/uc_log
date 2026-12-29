@@ -36,6 +36,7 @@
 #include "uc_log/printer/SeggerTerms.hpp"
 #include "uc_log/printer/SocketSession.hpp"
 #include "uc_log/printer/StopSignals.hpp"
+#include "uc_log/printer/SwitchingReader.hpp"
 #include "uc_log/printer/TargetLoss.hpp"
 #include "uc_log/printer/TimeDelayedQueue.hpp"
 #include "uc_log/printer/WrittenLog.hpp"
@@ -207,7 +208,9 @@ int main(int    argc,
     uc_log::printer::StopSignals stopSignals;
     auto const                   opts = uc_log::printer::parseOptions(argc, argv);
     if(!opts) { return 1; }
-    if(auto const why = uc_log::printer::backendMissing(*opts, JLink::builtIn); !why.empty()) {
+    if(auto const why = uc_log::printer::backendMissing(opts->backend, JLink::builtIn);
+       !why.empty())
+    {
         fmt::print(stderr, "Error: {}\n", why);
         return 1;
     }
@@ -231,9 +234,7 @@ int main(int    argc,
         gui = std::make_unique<uc_log::printer::rtx::Gui>(
           model,
           uc_log::printer::rtx::WindowOptions{.frameInterval = o.uiFrameInterval,
-                                              .stats         = o.uiStats,
-                                              .probeBackend
-                                              = o.backend == uc_log::printer::Backend::probe});
+                                              .stats         = o.uiStats});
     }
     if(auto const table = loadLogFilter(messages, o.logFilterFile); table && gui) {
         gui->setCompiledFilter(*table);
@@ -383,38 +384,18 @@ int main(int    argc,
       sayFirmwareCheck
     };
 
-    uc_log::printer::ReaderOptions readerOptions{.preResetCommands = o.preResetCommands,
-                                                 .stall            = o.stallSignature,
-                                                 .park             = o.parkSignature,
-                                                 .flashReady       = o.flashReady,
-                                                 .flashWindow      = o.flashWindow,
-                                                 .beforeConnect    = {}};
-    // SEGGER's terms are a J-Link's
-    if(o.backend == uc_log::printer::Backend::jlink) {
-        readerOptions.beforeConnect = termsAcceptor(messages);
-    }
-    // a probe that reads RTT itself is told what the printer received, and the place of the log file in its stream is
-    // kept beside it with a journal of what came behind: a printer started here after one that was killed writes what
-    // that one had not, and goes on from there (uc_log/probe/PlaceKeeper.hpp). The
-    // log file's rows are written in the merge's fences (afterWritten below), each one behind the last of the lines in
-    // front of it (TimeDelayedQueue rule 5), and the place is kept behind that write in the directory it went to: the
-    // file holds every row the place covers
-    if(o.backend == uc_log::printer::Backend::probe && !o.rttViaPrinter) {
-        readerOptions.placeFile = std::filesystem::path{o.logDir} / "probe_place";
-        logFiles.flushOnlyWhenAsked();
-    }
-    // --jlink_script_file, --debug_key_file, --rtt_via_dll: each said once, for the backend in use
-    for(auto const& note : uc_log::printer::backendOptionNotes(o)) { messages.tool(note); }
-    if(o.rttViaDll) { readerOptions.directRtt = false; }
-    // --rtt_via_printer: on a Kvasir debug probe, the printer's own reading instead of the probe's
-    if(o.rttViaPrinter) {
-        readerOptions.rttViaPrinter = true;
-        if(o.backend == uc_log::printer::Backend::probe) {
-            messages.tool(
-              "--rtt_via_printer: RTT read by the printer through the probe, access "
-              "by access (the probe's own reader is not used)");
-        }
-    }
+    uc_log::printer::ReaderOptions readerOptions{
+      .preResetCommands = o.preResetCommands,
+      .stall            = o.stallSignature,
+      .park             = o.parkSignature,
+      .flashReady       = o.flashReady,
+      .flashWindow      = o.flashWindow,
+      // --rtt_via_dll, a J-Link's
+      .directRtt = !o.rttViaDll,
+      // --rtt_via_printer: on a Kvasir debug probe, the printer's own
+      // reading instead of the probe's
+      .rttViaPrinter = o.rttViaPrinter,
+      .beforeConnect = {}};
     if(o.leaveStuck) {
         readerOptions.leaveStuck = true;
         messages.tool(
@@ -545,20 +526,62 @@ int main(int    argc,
       = [&duplexHub](std::size_t ordinal,
                      std::size_t n) { duplexHub.consumeFromClient(ordinal, n); }};
 
-    auto const reader = uc_log::printer::makeReader(
-      o.backend,
-      uc_log::printer::ReaderConnection{.host         = o.host,
-                                        .device       = o.device,
-                                        .speed        = o.speed,
-                                        .probe        = o.probe,
-                                        .scriptFile   = o.jlinkScriptFile,
-                                        .debugKeyFile = o.debugKeyFile,
-                                        .kvasirOnUsb  = o.kvasirOnUsb},
-      std::move(readerSink),
-      std::move(image),
-      std::move(readerOptions),
-      std::move(duplexBridge));
-    uc_log::printer::ReaderPort& rttReader = *reader;
+    // the reader of one backend at a time, and what that backend needs of the printer's other parts: made here at the
+    // start and whenever the window connects to a probe of the other kind (the reader before it is gone then)
+    auto const makeReader
+      = [&o, &messages, &logFiles, readerSink, image, readerOptions, duplexBridge](
+          uc_log::printer::TargetPort::ConnectionSettings const& connection,
+          std::uint8_t                                           resetType) {
+            using uc_log::printer::Backend;
+            auto options      = readerOptions;
+            options.resetType = resetType;
+            // SEGGER's terms are a J-Link's
+            if(connection.backend == Backend::jlink) {
+                options.beforeConnect = termsAcceptor(messages);
+            }
+            // a probe that reads RTT itself is told what the printer received, and the place of the log file in its
+            // stream is kept beside it with a journal of what came behind: a printer started here after one that was
+            // killed writes what that one had not, and goes on from there (uc_log/probe/PlaceKeeper.hpp). The log
+            // file's rows are written in the merge's fences (afterWritten above), each one behind the last of the lines
+            // in front of it (TimeDelayedQueue rule 5), and the place is kept behind that write in the directory it
+            // went to: the file holds every row the place covers
+            if(connection.backend == Backend::probe && !o.rttViaPrinter) {
+                options.placeFile = std::filesystem::path{o.logDir} / "probe_place";
+                logFiles.flushOnlyWhenAsked();
+            } else {
+                logFiles.flushByItself();
+            }
+            for(auto const& note : uc_log::printer::backendOptionNotes(o, connection.backend)) {
+                messages.tool(note);
+            }
+            return uc_log::printer::makeReader(
+              connection.backend,
+              uc_log::printer::ReaderConnection{.host         = connection.host,
+                                                .device       = o.device,
+                                                .speed        = o.speed,
+                                                .probe        = connection.probe,
+                                                .scriptFile   = o.jlinkScriptFile,
+                                                .debugKeyFile = o.debugKeyFile,
+                                                .kvasirOnUsb
+                                                = connection.backend == Backend::probe
+                                               && connection.by == uc_log::printer::ConnectBy::usb},
+              readerSink,
+              image,
+              std::move(options),
+              duplexBridge);
+        };
+    uc_log::printer::SwitchingReader rttReader{
+      {.make = makeReader,
+       .refused =
+         [&o](uc_log::printer::Backend backend) {
+             return backend == uc_log::printer::Backend::probe
+                    ? uc_log::printer::probeRefuses(o.device)
+                    : std::string{uc_log::printer::backendMissing(backend, JLink::builtIn)};
+         }, .listJLinks = uc_log::printer::listJLinks,
+       .listKvasir = uc_log::printer::listDebugProbes},
+      messages,
+      uc_log::printer::firstConnection(o)
+    };
 
     uc_log::printer::HexBuildId            hexBuildId{o.hexFile};
     uc_log::printer::LossLedgerWatch const ledgerWatch{
@@ -577,14 +600,9 @@ int main(int    argc,
     if(controlServer) {
         controlServer->setTarget(controlTarget(
           rttReader,
-          [&rttReader,
-           &firmwareCheck,
-           &messages,
-           &controlServer,
-           &targetLostTotal,
-           startedUs,
-           backend = o.backend] {
-              auto probe = rttReader.probeInUse().value_or(uc_log::printer::ProbeInUse{});
+          [&rttReader, &firmwareCheck, &messages, &controlServer, &targetLostTotal, startedUs] {
+              auto const inUse = rttReader.inUse();
+              auto       probe = inUse.probe.value_or(uc_log::printer::ProbeInUse{});
               return uc_log::printer::control::StatusAnswer{
                 .running     = rttReader.linkStatus().isRunning != 0,
                 .halted      = rttReader.isHalted(),
@@ -597,12 +615,18 @@ int main(int    argc,
                 .ramImage    = rttReader.isRamImage(),
                 .targetLost  = targetLostTotal.load(),
                 .rttBytes    = rttReader.rttBytes(),
-                .backend     = backend,
+                .connection  = {.backend = inUse.connection.backend,
+                                .by      = inUse.connection.by,
+                                .host    = inUse.connection.host,
+                                .probe   = inUse.connection.probe,
+                                .changes = inUse.changes},
+                .backend     = inUse.connection.backend,
                 .probeSerial = probe.serial,
                 .probeWay    = probe.way,
                 .probeBuild
                 = probe.build.empty() ? std::nullopt : std::optional{std::move(probe.build)},
-                .swclk = probe.swclk};
+                .swclk = probe.swclk
+              };
           },
           messages,
           mapFacts,

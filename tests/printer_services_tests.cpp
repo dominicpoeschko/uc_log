@@ -432,6 +432,39 @@ void logFiles() {
 
 // LogFiles for an owner that keeps a place beside them (flushOnlyWhenAsked): no row reaches the file before flush(),
 // whatever the time, and a new directory is taken only there, behind the rows of the old one.
+// the owner goes (the printer changes to a probe that keeps no place): written by time again, no directory held back
+void logFilesWithoutTheOwnerAgain() {
+    auto const dir   = scratch("owner_gone");
+    auto const moved = scratch("owner_gone_moved");
+    fs::create_directories(dir);
+    fs::create_directories(moved);
+    uc_log::printer::MessageLog messages;
+    uc_log::printer::LogFiles   files{messages, {}, dir.string()};
+    files.flushOnlyWhenAsked();
+    uc_log::printer::LogEntry e{0, std::string_view{}};
+    e.logMsg   = "the owner's";
+    e.parsedOk = true;
+    files.add(std::chrono::system_clock::now(), e);
+    auto const old = files.path();
+    files.changeDir(moved.string());
+    files.flushByItself();
+    auto const by = [](auto const& there) {
+        for(int i = 0; i != 100 && !there(); ++i) {
+            uc_log::printer::Clock::sleep_for(uc_log::printer::LogFiles::flushPeriod);
+        }
+        return there();
+    };
+    CHECK(by([&] { return files.path().parent_path() == moved; }),
+          "the directory that waited is taken without a flush() asked for");
+    CHECK(lines(old).size() == 2 && lines(old)[1].contains("the owner's"),
+          "its row in the old one's file");
+    e.logMsg = "nobody's";
+    files.add(std::chrono::system_clock::now(), e);
+    CHECK(by([&] { return lines(files.path()).size() == 2; }), "the rows go out by themselves");
+    files.changeDir(dir.string());
+    CHECK(files.path().parent_path() == dir, "a directory is changed at once");
+}
+
 void logFilesForAnOwner() {
     auto const dir   = scratch("owned");
     auto const moved = scratch("owned_moved");
@@ -512,13 +545,14 @@ int main(int    argc,
       = uc_log::test::run(argc,
                           argv,
                           {
-                            {                   "bootRows",                    bootRows},
-                            {            "lossLedgerWatch",             lossLedgerWatch},
-                            {   "lossLedgerOfAnotherImage",    lossLedgerOfAnotherImage},
-                            {"lossLedgerOfTheRunningImage", lossLedgerOfTheRunningImage},
-                            { "lossLedgerOfAHalfBuiltTree",  lossLedgerOfAHalfBuiltTree},
-                            {                   "logFiles",                    logFiles},
-                            {         "logFilesForAnOwner",          logFilesForAnOwner},
+                            {                    "bootRows",                     bootRows},
+                            {             "lossLedgerWatch",              lossLedgerWatch},
+                            {    "lossLedgerOfAnotherImage",     lossLedgerOfAnotherImage},
+                            { "lossLedgerOfTheRunningImage",  lossLedgerOfTheRunningImage},
+                            {  "lossLedgerOfAHalfBuiltTree",   lossLedgerOfAHalfBuiltTree},
+                            {                    "logFiles",                     logFiles},
+                            {          "logFilesForAnOwner",           logFilesForAnOwner},
+                            {"logFilesWithoutTheOwnerAgain", logFilesWithoutTheOwnerAgain},
     });
     std::filesystem::remove_all(scratch("x").parent_path());
     return result;

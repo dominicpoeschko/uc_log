@@ -1,9 +1,10 @@
-"""Which probe a printer sits on, as far as an argument list says it: read from a `<target>.printer_args` or from a
-running printer's argv, two of them compared, and the argv of the printer behind a control socket.
+"""Which probe a printer sits on: as an argument list says it (a `<target>.printer_args`, a running printer's argv) and
+as the printer itself says it now, two of them compared, and the argv of the printer behind a control socket.
 
 For the tools that go through "the printer that serves the target" (uc_log_probe_target.py, the SDK's kvasir_bench):
 that printer is found by its log directory, and it may sit on another probe than the one the caller was told - the
-tree was pointed at another probe after the printer started. A flash through it then lands on the board of the OLD
+tree was pointed at another probe after the printer started, or a person connected the printer to another one in its
+window (its argv stays what it was: ask it, `where_now`). A flash through it then lands on the board of the OLD
 probe and reports success.
 
 Arguments compare as text: one probe has several names (a J-Link's nickname and serial number, a Kvasir probe on USB
@@ -12,6 +13,7 @@ them - the one that flashes goes on, the one that would stop a printer does not.
 """
 import os
 import socket
+import string
 import struct
 import typing
 from pathlib import Path
@@ -70,6 +72,32 @@ def where_of_file(args_file: Path) -> Where:
     return where(args_file.read_text().split("\n")[:-1])
 
 
+class Now(typing.NamedTuple):
+    """What a printer says of its probe (where_now)."""
+    where: Where
+    # how often it became another one since the printer started. 0: it is on the probe its arguments name. A flash or
+    # a reset sent with this number is refused by a printer that was connected elsewhere since
+    changes: int
+    serial: int     # the serial number of the probe it had its last session with; 0: none yet
+
+
+def where_now(status: dict) -> Now:
+    """The probe a printer sits on now, from its status answer: a person connects it to another probe, of either kind,
+    in its window. KeyError for an answer that does not say."""
+    now = status["connection"]
+    if now["backend"] == "probe" and now["by"] == "usb":
+        place = Where("probe", now["probe"] or "any", "", "")
+    else:
+        place = Where(now["backend"], "", now["host"]
+                      if now["by"] == "address" else "", now["probe"])
+    return Now(place, now["changes"], status["probe_serial"])
+
+
+def _serial(name: str) -> str:
+    """The name of a Kvasir probe as its serial number, "" for another name."""
+    return name.upper() if len(name) == 8 and all(c in string.hexdigits for c in name) else ""
+
+
 def _host_and_port(text: str) -> tuple[str, str]:
     """`host`, `host:port`, an IPv6 address whole or in brackets with a port (the printer's --host)."""
     if text.startswith("["):
@@ -110,8 +138,10 @@ def compare(a: Where, b: Where) -> str:
         return SAME if port_a == port_b else UNKNOWN
     if a.host or b.host:
         return UNKNOWN      # an address and a search
-    # two searches: by one name (or none: the only probe there is)
-    return SAME if a.probe == b.probe else UNKNOWN
+    # two searches: by one name (or none: the only probe there is), or two serial numbers
+    if a.probe == b.probe or (_serial(a.probe) and _serial(a.probe) == _serial(b.probe)):
+        return SAME
+    return OTHER if _serial(a.probe) and _serial(b.probe) else UNKNOWN
 
 
 def printer_argv(control: Path, timeout: float = 2) -> tuple[int, list[str]] | None:

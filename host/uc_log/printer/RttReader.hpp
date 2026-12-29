@@ -176,6 +176,8 @@ struct ReaderOptions {
     /// all the same (TargetHealth), and not by a Kvasir debug probe (its Attach says so). What is asked for - a reset,
     /// a flash - is made
     bool leaveStuck{false};
+    /// what the ordinary resets use until a SetResetType says otherwise (the choice made on the reader before this one)
+    std::uint8_t resetType{0};
     /// on the reader thread before every connect (jlinkPrinter: SEGGER's daily EDU terms accepted for today - a
     /// session can run past midnight)
     std::function<void()> beforeConnect{};
@@ -216,7 +218,7 @@ struct FreeingsOf<TransportT> {
 // The reader loop (framing, liveness, overflow reporting, reconnect policy), templated on its transport: the J-Link
 // DLL (jlink/JLink.hpp), a Kvasir debug probe (uc_log/probe/ProbeTransport.hpp), a host test's in-memory fake.
 template<typename TransportT>
-struct BasicRttReader final : uc_log::printer::ReaderPort {
+struct BasicRttReader final : uc_log::printer::BackendReader {
     /// Signs of a stuck target the chip package names (printer/TargetHealth.hpp): ReaderOptions::park / stall.
     using ParkSignature  = uc_log::printer::ParkSignature;
     using StallSignature = uc_log::printer::StallSignature;
@@ -226,7 +228,9 @@ private:
     using Status = typename TransportT::Status;
 
 public:
-    using Probe = uc_log::printer::TargetPort::Probe;
+    using Probe      = uc_log::printer::TargetPort::Probe;
+    using ProbeList  = uc_log::printer::TargetPort::ProbeList;
+    using ProbeKinds = uc_log::printer::TargetPort::ProbeKinds;
 
     /// What other threads ask of the target (printer/TargetOp.hpp), and the answer: bytes per op, or why not.
     using TargetOp     = uc_log::printer::TargetOp;
@@ -347,6 +351,14 @@ private:
 
     // a host / probe set meanwhile (setConnection) applies from this connection on; ReaderOptions::beforeConnect runs
     void takePendingConnection();
+
+    // Another connection is asked for and not begun: nothing is done on the probe in use any more.
+    [[nodiscard]] bool connectionPending() const;
+
+    // The reader's own wish for a flash or a reset - a download tried again, a recovery -, unless another connection is
+    // asked for: that one's board is not meant. `take`: a request to serve now, on the same terms.
+    void               askAgain(std::atomic<bool>& request);
+    [[nodiscard]] bool take(std::atomic<bool>& request);
 
     // What is known of the probe this connection is on, for the window and the status (probeInUse()): as the transport
     // tells it (inUse()) - once connected, and again behind each look at the connection -, else its serial number and
@@ -520,6 +532,10 @@ private:
     static constexpr std::string_view pausedMessage{
       "target paused for an announced reset: the probe stays off it"};
 
+    static constexpr std::string_view droppedMessage{
+      "a flash or a reset that was not done yet is dropped: the printer connects to another debug "
+      "probe"};
+
     std::string   host;   // connectionMutex's pendingConnection replaces it on the reader thread
     std::string   device;
     std::uint32_t speed;
@@ -539,8 +555,9 @@ private:
     std::atomic<bool>                 jlinkResetFlag;
     std::atomic<bool>                 flashFlag;
     std::atomic<unsigned>             flashesAsked_{};   // requests for one (its retries are none)
-    std::mutex                        connectionMutex;
+    mutable std::mutex                connectionMutex;
     std::optional<ConnectionSettings> pendingConnection;   // connectionMutex
+    bool                              requestDropped_{};   // connectionMutex: said as it is taken
 
     // nullopt: an ordinary image; else where the RAM image starts, or why that is not known
     std::optional<uc_log::printer::RamImageStartResult> ramImageStart() const;
@@ -640,7 +657,7 @@ private:
     bool offProbeOnce_{};         // reader thread: pause before the next connect
     std::atomic<bool>          probeListRequest{false};
     mutable std::mutex         probesMutex;
-    std::vector<Probe>         probes_;
+    ProbeList                  probes_;   // probesMutex
     std::atomic<std::uint64_t> probesVersion_{0};
     // the flash gate, the boot count, the target ops (and the halt state): after health_ and the configuration they
     // are given, before `thread`
@@ -719,11 +736,11 @@ public:
     // Reconnect with a different host / probe.
     void setConnection(ConnectionSettings settings) override;
 
-    // Ask the reader thread to list the probes; getProbes() has the result once
-    // getProbesVersion() changed.
-    void refreshProbes() override;
+    // Ask the reader thread to list the probes of its transport's kind, whichever are asked for; getProbes() has the
+    // result once getProbesVersion() changed.
+    void refreshProbes(ProbeKinds kinds) override;
 
-    std::vector<Probe> getProbes() const override;
+    ProbeList getProbes() const override;
 
     std::uint64_t getProbesVersion() const override;
 
@@ -739,6 +756,8 @@ public:
     bool isFlashing() const override;
 
     void setNoLogTimeout(std::uint32_t seconds) override;
+
+    void leave() override;
 };
 
 // The members are in RttReaderImpl.hpp. The printer's two readers - on the J-Link, on a Kvasir debug probe - are

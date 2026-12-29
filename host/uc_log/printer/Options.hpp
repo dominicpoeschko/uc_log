@@ -96,7 +96,7 @@ inline TargetPort::ConnectionSettings firstConnection(PrinterOptions const& o) {
     auto const by = !o.host.empty()                              ? ConnectBy::address
                   : o.kvasirOnUsb || o.backend == Backend::jlink ? ConnectBy::usb
                                                                  : ConnectBy::search;
-    return {.by = by, .host = o.host, .probe = o.probe};
+    return {.backend = o.backend, .by = by, .host = o.host, .probe = o.probe};
 }
 
 // nullopt: the command line is wrong (said on stderr). Options.cpp: the one TU with cxxopts.

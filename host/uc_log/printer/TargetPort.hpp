@@ -45,17 +45,31 @@ public:
         std::string   product{};
         std::string   nickName{};
         bool          onUsb{};
-        bool kvasir{};   // a Kvasir debug probe a search on the network found; else a J-Link
+        bool          kvasir{};   // a Kvasir debug probe; else a J-Link
     };
 
-    /// What the transport is told to open. By address: the probe at `host`. On USB: the J-Link `probe` names by its
-    /// serial number or nickname, the Kvasir probe it names by its serial number in 8 hexadecimal digits - empty: the
-    /// only one there. By a search: the Kvasir probe `probe` names (its name or serial number; empty: the only one
-    /// that answers).
+    /// The probes found - J-Links and Kvasir probes alike, whichever kind the printer uses now - and why one of the
+    /// kinds, or some of it, could not be looked for.
+    struct ProbeList {
+        std::vector<Probe>       probes{};
+        std::vector<std::string> notes{};
+    };
+
+    /// What refreshProbes looks for. A search for J-Links holds the log up where a J-Link is in use (its DLL answers
+    /// one thread), one for Kvasir probes never does.
+    enum class ProbeKinds : std::uint8_t { all, kvasir };
+
+    /// What the printer is told to connect to: a probe of either kind (`backend`). By address: the probe at `host`. On
+    /// USB: the J-Link `probe` names by its serial number or nickname, the Kvasir probe it names by its serial number
+    /// in 8 hexadecimal digits - empty: the only one there. By a search: the Kvasir probe `probe` names (its name or
+    /// serial number; empty: the only one that answers).
     struct ConnectionSettings {
+        Backend     backend{Backend::jlink};
         ConnectBy   by{ConnectBy::usb};
         std::string host{};
         std::string probe{};
+
+        bool operator==(ConnectionSettings const&) const = default;
     };
 
     TargetPort()                             = default;
@@ -89,10 +103,13 @@ public:
     virtual void resetTarget() = 0;
     virtual void resetJLink()  = 0;
 
-    /// Asks the reader thread to list the probes; getProbes() has the result once getProbesVersion() moved.
-    virtual void                             refreshProbes()          = 0;
-    [[nodiscard]] virtual std::vector<Probe> getProbes() const        = 0;
-    [[nodiscard]] virtual std::uint64_t      getProbesVersion() const = 0;
+    /// Asks for the probes to be listed; getProbes() has the result once getProbesVersion() moved.
+    virtual void                        refreshProbes(ProbeKinds kinds) = 0;
+    [[nodiscard]] virtual ProbeList     getProbes() const               = 0;
+    [[nodiscard]] virtual std::uint64_t getProbesVersion() const        = 0;
+
+    /// Why the printer cannot use a probe of that kind; empty: it can.
+    [[nodiscard]] virtual std::string backendRefused(Backend /*backend*/) const { return {}; }
 
     virtual void setConnection(ConnectionSettings settings) = 0;
     virtual void setNoLogTimeout(std::uint32_t seconds)     = 0;

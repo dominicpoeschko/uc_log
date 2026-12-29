@@ -28,9 +28,13 @@ from uc_log_client import control_socket_path  # noqa: E402
 
 class FakePrinter:
     """A control socket in `log_dir` that answers every request line: a ping with a pong, `refuse` with an error,
-    anything else with its own command; `asked` holds the requests."""
+    anything else with its own command, a status with the probe it is `connected` to (changes 0: the one its arguments name); `asked`
+    holds the requests."""
 
     def __init__(self, log_dir: Path, refuse: str | None = None):
+        self.connected: dict | None = {"changes": 0, "backend": "jlink", "by": "usb",
+                                       "host": "", "probe": ""}
+        self.serial = 0
         log_dir.mkdir(parents=True, exist_ok=True)
         self.log_dir = log_dir
         self.asked: list[dict] = []
@@ -58,10 +62,13 @@ class FakePrinter:
                         raw, pending = pending.split(b"\n", 1)
                         req = json.loads(raw)
                         self.asked.append(req)
-                        if req["cmd"] != "ping" and self.refuse is not None:
+                        if req["cmd"] not in ("ping", "status") and self.refuse is not None:
                             answer = {"cmd": "error", "error": self.refuse}
                         else:
                             answer = {"cmd": req["cmd"]}
+                            if req["cmd"] == "status" and self.connected is not None:
+                                answer.update(
+                                    connection=self.connected, probe_serial=self.serial)
                         peer.sendall((json.dumps(answer) + "\n").encode())
 
     def stop(self):
@@ -70,7 +77,8 @@ class FakePrinter:
         self.thread.join()
 
     def requests(self) -> list[dict]:
-        return [r for r in self.asked if r["cmd"] != "ping"]
+        """What was asked of it, but for whether it is there and on which probe."""
+        return [r for r in self.asked if r["cmd"] not in ("ping", "status")]
 
 
 class Dispatch(unittest.TestCase):
@@ -148,7 +156,7 @@ class Dispatch(unittest.TestCase):
         printer = self.printer(self.log_dir)
         self.assertEqual(self.run_script(
             "flash", "--log-dir", str(self.log_dir)), 0)
-        self.assertEqual(printer.requests(), [{"cmd": "flash"}])
+        self.assertEqual(printer.requests(), [{"cmd": "flash", "changes": 0}])
         self.assertIsNone(self.tool_args(),
                           "the tool is not run beside a printer")
 
@@ -165,7 +173,7 @@ class Dispatch(unittest.TestCase):
             self.log_dir, refuse="flash failed: the flash does not hold what was programmed")
         self.assertEqual(self.run_script(
             "flash", "--log-dir", str(self.log_dir)), 1)
-        self.assertEqual(printer.requests(), [{"cmd": "flash"}])
+        self.assertEqual(printer.requests(), [{"cmd": "flash", "changes": 0}])
         self.assertIsNone(self.tool_args(),
                           "and the tool does not try behind it")
 
@@ -192,11 +200,11 @@ class Dispatch(unittest.TestCase):
         printer = self.printer(self.log_root / "other_debug")
         self.assertEqual(self.run_script(
             "reset", "--log-root", str(self.log_root)), 0)
-        self.assertEqual(printer.requests(), [{"cmd": "reset"}])
+        self.assertEqual(printer.requests(), [{"cmd": "reset", "changes": 0}])
         self.assertEqual(self.run_script("reset", "--line",
                          "--log-root", str(self.log_root)), 0)
         self.assertEqual(printer.requests()
-                         [-1], {"cmd": "reset", "line": True})
+                         [-1], {"cmd": "reset", "line": True, "changes": 0})
         self.assertIsNone(self.tool_args())
 
     def test_reset_without_a_log_root_runs_the_tool(self):
@@ -221,9 +229,45 @@ class Dispatch(unittest.TestCase):
             self.assertIn(f"not flashed: the printer of {self.log_dir} (pid 4000) {text}, blink_debug.printer_args "
                           "names the Kvasir probe on USB", err.getvalue())
             self.assertEqual(printer.requests(), [],
-                             "the printer is not asked")
+                             "the printer is not asked to")
             self.assertIsNone(self.tool_args(),
                               "and the tool does not flash beside it")
+
+    def test_a_printer_connected_elsewhere_in_its_window(self):
+        """Its arguments stay what they were: what it answers counts, both ways."""
+        printer = self.printer(self.log_dir)
+        printer.connected = {"backend": "jlink", "by": "usb",
+                             "host": "", "probe": "Some J-Link", "changes": 1}
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.run_script("flash", "--log-dir", str(self.log_dir)), 1)
+        self.assertIn(
+            "(pid 4000) was connected to J-Link 'Some J-Link' in its window, ", err.getvalue())
+        self.assertEqual(printer.requests(), [])
+        self.argv[self.log_dir] = ["--probe", "Some J-Link"]
+        self.args_file.write_text(
+            "--device\nRP2350_M33_0\n--host\n192.0.2.7\n--backend\nprobe\n")
+        printer.connected = {"backend": "probe", "by": "address",
+                             "host": "192.0.2.7", "probe": "", "changes": 2}
+        self.assertEqual(self.run_script(
+            "flash", "--log-dir", str(self.log_dir)), 0)
+        self.assertEqual(printer.requests(), [{"cmd": "flash", "changes": 2}])
+        # a name for the address: maybe this probe, maybe another - no yes for a printer that was connected elsewhere
+        printer.connected.update(by="search", probe="bench", changes=3)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_script(
+                "flash", "--log-dir", str(self.log_dir)), 1)
+        self.assertEqual(len(printer.requests()), 1)
+
+    def test_a_printer_that_does_not_say_where_it_is(self):
+        printer = self.printer(self.log_dir)
+        printer.connected = None
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.run_script(
+                "flash", "--log-dir", str(self.log_dir)), 1)
+        self.assertIn("does not say which probe it is on", err.getvalue())
+        self.assertEqual(printer.requests(), [])
+        self.assertIsNone(self.tool_args(),
+                          "and the tool does not flash beside it")
 
     def test_a_printer_whose_probe_the_arguments_do_not_tell_is_used(self):
         """`usb` (whichever probe is on USB) and a serial number may be one probe: as before, the printer flashes."""
@@ -232,14 +276,14 @@ class Dispatch(unittest.TestCase):
                                    "probe", "--usb_probe", "0BADF00D"]
         self.assertEqual(self.run_script(
             "flash", "--log-dir", str(self.log_dir)), 0)
-        self.assertEqual(printer.requests(), [{"cmd": "flash"}])
+        self.assertEqual(printer.requests(), [{"cmd": "flash", "changes": 0}])
 
     def test_a_printer_that_cannot_be_read_is_used(self):
         printer = self.printer(self.log_dir)
         with unittest.mock.patch.object(target, "printer_argv", return_value=None):
             self.assertEqual(self.run_script(
                 "flash", "--log-dir", str(self.log_dir)), 0)
-        self.assertEqual(printer.requests(), [{"cmd": "flash"}])
+        self.assertEqual(printer.requests(), [{"cmd": "flash", "changes": 0}])
 
     def test_reset_passes_over_a_printer_on_another_probe(self):
         """A tree with images for two boards: the printer of the other board's image is not this reset's."""
@@ -251,7 +295,7 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(jlink.requests(), [])
         self.assertEqual(self.tool_args(), [
                          "reset", "--args_file", str(self.args_file)])
-        self.assertIn(f"printer 4000 of {jlink.log_dir} sits on J-Link 'Some J-Link', not on the Kvasir probe on USB: "
+        self.assertIn(f"the printer of {jlink.log_dir} (pid 4000) sits on J-Link 'Some J-Link', not on the Kvasir probe on USB: "
                       "not asked", err.getvalue())
         self.ran.unlink()
         mine = self.printer(self.log_root / "other_debug")
@@ -259,7 +303,7 @@ class Dispatch(unittest.TestCase):
             self.assertEqual(self.run_script(
                 "reset", "--log-root", str(self.log_root)), 0)
         self.assertEqual((jlink.requests(), mine.requests()),
-                         ([], [{"cmd": "reset"}]))
+                         ([], [{"cmd": "reset", "changes": 0}]))
         self.assertIsNone(self.tool_args())
 
     def test_an_argument_file_that_is_not_there(self):
@@ -285,7 +329,7 @@ class Dispatch(unittest.TestCase):
         try:
             self.assertEqual(self.run_script(
                 "flash", "--log-dir", str(deep)), 0)
-            self.assertEqual(printer.requests(), [{"cmd": "flash"}])
+            self.assertEqual(printer.requests(), [{"cmd": "flash", "changes": 0}])
         finally:
             printer.stop()
             self.printers.remove(printer)
@@ -295,6 +339,32 @@ class Dispatch(unittest.TestCase):
 class PrinterProbe(unittest.TestCase):
     """uc_log_printer_probe: which probe an argument list names, two of them compared, and whose process answers a
     control socket."""
+
+    def test_the_probe_a_printer_answers(self):
+        for now, found in ((("jlink", "usb", "", ""), place.Where("jlink", "", "", "")),
+                           (("jlink", "usb", "", "Some"), place.Where("jlink", "", "", "Some")),
+                           (("jlink", "address", "192.0.2.7", ""), place.Where("jlink", "", "192.0.2.7", "")),
+                           (("probe", "usb", "", ""), place.Where("probe", "any", "", "")),
+                           (("probe", "usb", "", "0BADF00D"), place.Where("probe", "0BADF00D", "", "")),
+                           # an address kept from before is not where it is
+                           (("probe", "search", "192.0.2.7", "bench"), place.Where("probe", "", "", "bench")),
+                           (("probe", "address", "192.0.2.7", ""), place.Where("probe", "", "192.0.2.7", ""))):
+            with self.subTest(now):
+                self.assertEqual(place.where_now(
+                    {"connection": {**dict(zip(("backend", "by", "host", "probe"), now)), "changes": 3},
+                     "probe_serial": 7}), place.Now(found, 3, 7))
+        with self.assertRaises(KeyError):
+            place.where_now({"cmd": "status"})
+
+    def test_two_serial_numbers_are_two_probes(self):
+        def search(name):
+            return place.Where("probe", "", "", name)
+        self.assertEqual(place.compare(
+            search("0BADF00D"), search("0badf00d")), place.SAME)
+        self.assertEqual(place.compare(
+            search("0BADF00D"), search("0BADF11D")), place.OTHER)
+        self.assertEqual(place.compare(
+            search("0BADF00D"), search("bench")), place.UNKNOWN)
 
     USB = ["--backend", "probe", "--usb_probe", "any"]
 

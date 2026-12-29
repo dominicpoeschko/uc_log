@@ -75,8 +75,9 @@ public:
     /// The bytes written into the file so far; with allWritten(), the end of its last row.
     [[nodiscard]] std::uint64_t size() const { return size_; }
 
-    /// Rows a failed write could not take are written by the next flush(), up to keptLimit.
-    void keepWhileFailing() { keep_ = true; }
+    /// Rows a failed write could not take are written by the next flush(), up to keptLimit; `keep` false: they are lost
+    /// again, from the next failed write on.
+    void keepWhileFailing(bool keep = true) { keep_ = keep; }
 
     /// Every row given so far is in the file: nothing waits, and nothing was dropped since the last write that
     /// worked (true without a file: there is nothing to write into).

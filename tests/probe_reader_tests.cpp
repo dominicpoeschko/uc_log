@@ -1159,11 +1159,17 @@ namespace {
         bench.log(1);
         bench.start();
         CHECK(bench.logged(1) && on(ProbeWay::network) && device.opens == 0, "at an address");
-        bench.reader->setConnection({.by = ConnectBy::usb, .host = {}, .probe = {}});
+        bench.reader->setConnection({.backend = uc_log::printer::Backend::probe,
+                                     .by      = ConnectBy::usb,
+                                     .host    = {},
+                                     .probe   = {}});
         CHECK(on(ProbeWay::usb) && device.opens == 1, "Connect with USB: on the probe's USB");
         bench.log(1);
         CHECK(bench.logged(2), "and the log goes on there");
-        bench.reader->setConnection({.by = ConnectBy::address, .host = "192.0.2.7", .probe = {}});
+        bench.reader->setConnection({.backend = uc_log::printer::Backend::probe,
+                                     .by      = ConnectBy::address,
+                                     .host    = "192.0.2.7",
+                                     .probe   = {}});
         CHECK(on(ProbeWay::network), "Connect with an address: off USB again");
         bench.reader.reset();
         FakeConnector::usbDevice = nullptr;
@@ -1286,6 +1292,43 @@ namespace {
                      [](std::byte b) { return b == std::byte{0xFF}; });
         }
     };
+
+    // What was asked for the board of one probe - and could not be done yet - is not done on the next one's.
+    void askedForAnotherBoard() {
+        FlashBench bench{"probe_reader_other_board"};
+        bench.log(1);
+        bench.start();
+        CHECK(bench.logged(1), "a session runs");
+        {
+            std::scoped_lock<std::mutex> const lock{bench.probe.mutex};
+            bench.probe.gone = true;
+        }
+        CHECK(waitFor([&] { return bench.said.anyMessage("fake probe: connection closed"); }, 5s),
+              "the probe is away");
+        bench.reader->flash();
+        bench.reader->resetTarget();
+        bench.reader->setConnection({.backend = uc_log::printer::Backend::probe,
+                                     .by      = uc_log::printer::ConnectBy::address,
+                                     .host    = "192.0.2.8",
+                                     .probe   = {}});
+        CHECK(!bench.reader->probeInUse(), "no probe's serial number beside another's address");
+        {
+            std::scoped_lock<std::mutex> const lock{bench.probe.mutex};
+            bench.probe.gone = false;
+        }
+        CHECK(
+          waitFor([&] { return bench.said.anyMessage("a flash or a reset that was not done yet"); },
+                  10s),
+          "said");
+        bench.log(1);
+        CHECK(bench.logged(2, 10s), "the log of the next one");
+        {
+            std::scoped_lock<std::mutex> const lock{bench.probe.mutex};
+            CHECK(bench.probe.flashBegins == 0, "its flash is untouched");
+        }
+        CHECK(!bench.said.anyMessage("resetting target"), "and it was not reset");
+        CHECK(bench.reader->flashAndWait(20s).has_value(), "one asked for there is done");
+    }
 
     void flashThroughTheProbe() {
         FlashBench bench{"probe_reader_flash"};
@@ -1781,6 +1824,44 @@ namespace {
             CHECK(bench.probe.rttResumes != 0, "at the place in the file");
         }
         CHECK(!next.anyMessage("new place") && !next.anyMessage("lost"), "nothing to say about it");
+        again.reset();
+        std::filesystem::remove_all(dir);
+    }
+
+    // The printer goes on through another backend: its place is closed at the probe, which would read the rings on for
+    // it beside the reader that follows, and the file is gone - coming back later begins at a new place, with nothing
+    // said lost. (The printer's own end keeps both: placeKeptInAFile.)
+    void placeClosedByLeaving() {
+        auto const dir = std::filesystem::temp_directory_path()
+                       / ("uc_log_probe_reader_leave_" + std::to_string(::getpid()));
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        auto const file = dir / "probe_place";
+        Bench      bench;
+        bench.log(3);
+        bench.start("RP2350_M33_0", uc_log::printer::ReaderOptions{.placeFile = file});
+        CHECK(bench.logged(3), "three lines");
+        CHECK(waitFor([&] { return std::filesystem::exists(file); }, 4s), "the place in the file");
+        bench.reader->leave();
+        CHECK(!std::filesystem::exists(file), "the file is gone with the place");
+        {
+            std::scoped_lock<std::mutex> const lock{bench.probe.mutex};
+            CHECK(bench.probe.placeCloses == 1, "closed at the probe");
+        }
+        bench.reader.reset();
+        Said next;
+        auto again = makeReader(next,
+                                "RP2350_M33_0",
+                                uc_log::printer::ReaderOptions{.placeFile = file},
+                                false);
+        CHECK(waitFor([&] { return again->sessionCount() != 0; }, 4s), "back on the probe");
+        bench.log(1);
+        CHECK(logged(next, 1), "the log goes on");
+        {
+            std::scoped_lock<std::mutex> const lock{bench.probe.mutex};
+            CHECK(bench.probe.rttResumes == 0, "at a new place");
+        }
+        CHECK(!next.anyMessage("lost"), "nothing said lost");
         again.reset();
         std::filesystem::remove_all(dir);
     }
@@ -4410,6 +4491,7 @@ int main(int    argc,
         {                           "connectionCut",                            t::connectionCut},
         {                  "awayWhileTheTargetLogs",                   t::awayWhileTheTargetLogs},
         {                        "probeGoneAndBack",                         t::probeGoneAndBack},
+        {                    "askedForAnotherBoard",                     t::askedForAnotherBoard},
         {                                   "onUsb",                                    t::onUsb},
         {                              "anotherWay",                               t::anotherWay},
         {                       "noControlBlockYet",                        t::noControlBlockYet},
@@ -4426,6 +4508,7 @@ int main(int    argc,
         {                          "waitByTheProbe",                           t::waitByTheProbe},
         {                        "sampleByTheProbe",                         t::sampleByTheProbe},
         {                        "placeKeptInAFile",                         t::placeKeptInAFile},
+        {                    "placeClosedByLeaving",                     t::placeClosedByLeaving},
         {                   "placeKeptAcrossAFlash",                    t::placeKeptAcrossAFlash},
         {                 "cutRecordWithoutItsRest",                  t::cutRecordWithoutItsRest},
         {                      "cutRecordThenABoot",                       t::cutRecordThenABoot},

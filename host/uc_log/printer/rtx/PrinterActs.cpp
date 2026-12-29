@@ -45,11 +45,14 @@ namespace {
         }
 
         void operator()(action::ListProbes const&) const {
-            onTarget([](TargetPort& t) { t.refreshProbes(); });
+            onTarget([](TargetPort& t) { t.refreshProbes(TargetPort::ProbeKinds::all); });
         }
 
         void operator()(action::Connect const& c) const {
-            onTarget([s = TargetPort::ConnectionSettings{c.by, c.host, c.probe}](TargetPort& t) {
+            onTarget([s = TargetPort::ConnectionSettings{.backend = c.backend,
+                                                         .by      = c.by,
+                                                         .host    = c.host,
+                                                         .probe   = c.probe}](TargetPort& t) {
                 t.setConnection(s);
             });
         }
@@ -160,7 +163,7 @@ namespace {
 
         void operator()(action::Edit const&) const {}
 
-        void operator()(action::ChooseWay const&) const {}
+        void operator()(action::ConnectAt const&) const {}
 
         void operator()(action::PickProbe const&) const {}
 

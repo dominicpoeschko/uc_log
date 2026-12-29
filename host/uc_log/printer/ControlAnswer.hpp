@@ -305,11 +305,18 @@ namespace Detail {
         }
     }
 
+    // `changes`: the connection the client looked at (Connection::changes); nullopt: whichever it is
     inline control::Answer action(ControlTarget::Action const& a,
                                   ControlTarget const&         t,
+                                  std::optional<std::uint32_t> changes,
                                   std::function<bool()> const& cancelled,
                                   control::Answer              done) {
         if(!a) { return error("not available here"); }
+        if(changes && t.status && t.status().connection.changes != *changes) {
+            return error(
+              "nothing done: the printer was connected to another debug probe meanwhile (in its "
+              "window)");
+        }
         auto const result
           = a([&] { return (t.stop != nullptr && *t.stop) || (cancelled && cancelled()); });
         if(!result) { return error(result.error()); }
@@ -321,14 +328,15 @@ namespace Detail {
                                   std::function<bool()> const& cancelled) {
         return action(r.line.value_or(false) ? t.resetLine : t.reset,
                       t,
+                      r.changes,
                       cancelled,
                       control::ResetAnswer{});
     }
 
-    inline control::Answer answer(control::Flash const&,
+    inline control::Answer answer(control::Flash const&        f,
                                   ControlTarget const&         t,
                                   std::function<bool()> const& cancelled) {
-        return action(t.flash, t, cancelled, control::FlashAnswer{});
+        return action(t.flash, t, f.changes, cancelled, control::FlashAnswer{});
     }
 
     inline control::Answer answer(control::Halt const&,

@@ -618,6 +618,7 @@ uc_log_add_test(
     connectionCut
     awayWhileTheTargetLogs
     probeGoneAndBack
+    askedForAnotherBoard
     onUsb
     anotherWay
     noControlBlockYet
@@ -634,6 +635,7 @@ uc_log_add_test(
     waitByTheProbe
     sampleByTheProbe
     placeKeptInAFile
+    placeClosedByLeaving
     placeKeptAcrossAFlash
     cutRecordWithoutItsRest
     cutRecordThenABoot
@@ -778,7 +780,27 @@ uc_log_add_test(
     lossLedgerOfTheRunningImage
     lossLedgerOfAHalfBuiltTree
     logFiles
-    logFilesForAnOwner)
+    logFilesForAnOwner
+    logFilesWithoutTheOwnerAgain)
+# the reader in front of the two backends: a change from one kind of probe to the other, the list of both
+uc_log_add_test(
+    uc_log_test_switching_reader
+    switching_reader_tests.cpp
+    LINKS
+    printer
+    CASES
+    thereAndBack
+    sameKind
+    sameKindDuringAFlash
+    choicesCarried
+    duringAFlash
+    askedAgainMeanwhile
+    notMadeAtOnce
+    refusedKind
+    bothListed
+    kvasirAlone
+    listAndChange
+    endMeanwhile)
 uc_log_add_test(
     uc_log_test_printer_model
     printer_model_tests.cpp
@@ -905,7 +927,8 @@ uc_log_add_test(
     settingsPage
     markerSwitches
     debuggerPage
-    debuggerPageOfAProbe
+    debuggerPageBothKinds
+    probesLookedFor
     healthPage
     inspectPages
     profilePage)
@@ -955,6 +978,7 @@ uc_log_add_test(
     CASES
     settingsRows
     debuggerRows
+    refusedKindRows
     probeInUseRow
     statisticsRows
     appendKeepsActions
@@ -994,6 +1018,7 @@ uc_log_add_test(
     recentAndNumbers
     addresses
     probes
+    probeNames
     paths
     symbolsAndTimes)
 # the front-end-neutral metric view: a series' numbers and tally, the braille plot, the ranges, the store's summaries,

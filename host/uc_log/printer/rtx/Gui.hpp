@@ -26,7 +26,6 @@ class Window;
 struct WindowOptions {
     std::chrono::microseconds frameInterval{};   // between frames; zero: the window's own pace
     bool                      stats{};   // at quit: UI-thread CPU, frames, digests on stderr
-    bool probeBackend{};   // the target is reached through a Kvasir debug probe (--backend probe)
 };
 
 class Gui {

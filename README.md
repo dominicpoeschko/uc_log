@@ -384,13 +384,34 @@ takes the one it names, after the search's second (two probes may share a name -
 and one probe's serial number may be another's name: a name that names two is refused); without it the only one that
 answers. Beside `--host`, `--probe` is the J-Link's
 too. A Kvasir tree with `KVASIR_DEBUG_PROBE` set reads neither `JLINK_IP` nor `JLINK_PROBE`: its `flash_<target>`, `reset`
-and `connect` go through the probe too ("One thing through a probe: uc_log_probe_tool"). The window's probe list (the debugger page's Connection box, its "Name ..." dialog) shows what that search finds,
-a probe of another protocol marked so: a printer lists what its backend connects to, the Kvasir probes with `--backend
-probe` and the J-Links with `jlink`; the box has three ways to a probe - USB, a search, an address - and shows under
-each the probes it reaches, by their serial number in eight hexadecimal digits; Connect takes the way chosen there,
-whatever the printer was started with. Its first line names the probe of the last connection: its serial number, the way
+and `connect` go through the probe too ("One thing through a probe: uc_log_probe_tool").
+
+**The window changes from one probe to another while it runs, also between a J-Link and a Kvasir probe.** The debugger
+page's Connection box (and its "Name ..." dialog) lists the probes of both kinds, whichever the printer is on: the
+J-Links on USB and on the network, the Kvasir probes on USB and those a search finds, one of another protocol marked
+so. Choose one - or "at an address" and which kind is there - and press Connect: the old session ends, its probe is
+free, and the log goes on in the same window, the same files and on the same control socket. The lists are made when the
+page is opened first and by "List the probes"; the Kvasir probes' again every few seconds while it is open, the
+J-Links' not, since looking for them holds up the log of a J-Link. A kind this printer cannot use is listed with the
+reason: the Kvasir probes for a chip that is no RP2350, the J-Links without SEGGER's library.
+
+- The other probe may have another board: the firmware check runs at every session, and a flash or a reset is that
+  board's from then on.
+- What the target logs meanwhile waits in its rings; what does not fit there is lost as in any pause.
+- What was asked for one board is not done on the next one's, also between two probes of one kind: a flash or a reset
+  that is waited for ends with an error when a change is asked for, one nobody waits for is dropped and said, and until
+  the change is made every request is refused with "the printer changes to another debug probe".
+- `status` counts the changes (`connection`.`changes`, 0 = where the command line says). A `flash` or `reset` request
+  that carries the number it saw (`"changes": 0`) is refused where somebody has connected the printer to another probe
+  since; `kvasir_bench` and a firmware tree's `flash_<target>` send it, and refuse a printer that was connected
+  elsewhere unless its probe is the target's for sure.
+- It is this printer's choice only: the next one starts with what its command line (the firmware tree) names.
+
+The box's first line names the probe of the last connection: its serial number, the way
 to it, its firmware's build and SWCLK as it is now - the control socket's `status` has the same (`backend`,
-`probe_serial`, `probe_way`, `probe_build`, `swclk_khz`; a J-Link has no build and no SWCLK there). A probe reached only
+`probe_serial`, `probe_way`, `probe_build`, `swclk_khz`; a J-Link has no build and no SWCLK there), and in
+`connection` the probe the printer is told to connect to now, which the command line no longer says after a change
+(`tools/uc_log_printer_probe.py`, `where_now`). A probe reached only
 through a router is named by `--host`. The reader is the same one - the same firmware check, resets, recovery, control
 socket and window - on another transport (`host/uc_log/probe/ProbeTransport.hpp`). The
 target is an RP2350: a probe knows no other chip. A printer built on a machine without SEGGER's library has this way

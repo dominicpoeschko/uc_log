@@ -57,6 +57,7 @@ public:
             nextDir_ = dir;
             return;
         }
+        nextDir_.reset();
         openUnlocked(dir);
     }
 
@@ -70,6 +71,14 @@ public:
         std::scoped_lock<std::mutex> const lock{mutex_};
         byOwner_ = true;
         file_.keepWhileFailing();
+    }
+
+    /// As at the start: the rows are written every flushPeriod (that owner is gone). A directory that waits for a flush
+    /// is taken by the next one.
+    void flushByItself() {
+        std::scoped_lock<std::mutex> const lock{mutex_};
+        byOwner_ = false;
+        file_.keepWhileFailing(false);
     }
 
     void setEnabled(bool enabled) {

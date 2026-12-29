@@ -308,29 +308,33 @@ void switches() {
     CHECK(!parse(args), "a pace above 1000 frames per second is refused");
 }
 
-// the start-up messages of the backend-bound options describe only the backend in use: a firmware tree that names a
-// J-Link script for its flashing and a probe as the printer's backend gets no message about a J-Link running it
+// the messages of the backend-bound options describe only the backend the printer begins on: a firmware tree that names
+// a J-Link script for its flashing and a probe as the printer's backend gets no message about a J-Link running it
 void backendNotes() {
     using uc_log::printer::Backend;
     uc_log::printer::PrinterOptions o{};
-    CHECK(uc_log::printer::backendOptionNotes(o).empty(), "no such option: nothing said");
+    CHECK(uc_log::printer::backendOptionNotes(o, Backend::jlink).empty(),
+          "no such option: nothing said");
     o.jlinkScriptFile = "unlock.JLinkScript";
     o.debugKeyFile    = "chip.debugkey";
     o.rttViaDll       = true;
-    auto const jlink  = uc_log::printer::backendOptionNotes(o);
+    o.rttViaPrinter   = true;
+    auto const jlink  = uc_log::printer::backendOptionNotes(o, Backend::jlink);
     CHECK(jlink.size() == 3
             && jlink[0] == "the J-Link runs the script unlock.JLinkScript at every connect"
             && jlink[1].starts_with("--debug_key_file chip.debugkey means nothing to a J-Link")
             && jlink[2].starts_with("--rtt_via_dll: RTT through the J-Link DLL"),
           "on a J-Link: the script and the DLL's RTT are its, the key file is not");
-    o.backend        = Backend::probe;
-    auto const probe = uc_log::printer::backendOptionNotes(o);
-    CHECK(probe.size() == 3
-            && probe[0].starts_with(
-              "--jlink_script_file unlock.JLinkScript means nothing to a Kvasir probe")
-            && probe[1] == "the probe enters the debug key from chip.debugkey at every attach"
-            && probe[2].starts_with("--rtt_via_dll means nothing to a Kvasir probe"),
-          "on a probe: the key file is its, the script and the DLL's RTT are not");
+    auto const probe = uc_log::printer::backendOptionNotes(o, Backend::probe);
+    CHECK(
+      probe.size() == 4
+        && probe[0].starts_with(
+          "--jlink_script_file unlock.JLinkScript means nothing to a Kvasir probe")
+        && probe[1] == "the probe enters the debug key from chip.debugkey at every attach"
+        && probe[2].starts_with("--rtt_via_dll means nothing to a Kvasir probe")
+        && probe[3].starts_with("--rtt_via_printer: RTT read by the printer through the probe"),
+      "on a probe: the key file and the printer's own reading are its, the script and the DLL's "
+      "RTT are not");
     CHECK(std::ranges::none_of(probe, [](auto const& n) { return n.contains("the J-Link runs"); })
             && std::ranges::none_of(probe, [](auto const& n) { return n.contains("RTT through"); }),
           "and no message describes a J-Link at work");
@@ -340,6 +344,7 @@ void backendNotes() {
 // what the window starts with: a debugger page that says "a search finds" for a probe on USB would connect to another
 // one at a click
 void firstConnection() {
+    using uc_log::printer::Backend;
     using uc_log::printer::ConnectBy;
     auto const by = [](std::vector<std::string> const& more) {
         auto args = printerArgs();   // names a J-Link: --probe "probe a"
@@ -348,13 +353,15 @@ void firstConnection() {
         return uc_log::printer::firstConnection(o);
     };
     auto const jlink = by({});
-    CHECK(jlink.by == ConnectBy::usb && jlink.host.empty() && jlink.probe == "probe a",
+    CHECK(jlink.backend == Backend::jlink && jlink.by == ConnectBy::usb && jlink.host.empty()
+            && jlink.probe == "probe a",
           "a J-Link without --host: on USB, by its name");
     auto const jlinkOnNetwork = by({"--host", "192.0.2.5"});
     CHECK(jlinkOnNetwork.by == ConnectBy::address && jlinkOnNetwork.host == "192.0.2.5",
           "a J-Link at --host: at that address");
     auto const probe = by({"--backend", "probe", "--host", "192.0.2.7"});
-    CHECK(probe.by == ConnectBy::address && probe.host == "192.0.2.7" && probe.probe.empty(),
+    CHECK(probe.backend == Backend::probe && probe.by == ConnectBy::address
+            && probe.host == "192.0.2.7" && probe.probe.empty(),
           "a Kvasir probe at --host: at that address");
     auto const searched = by({"--backend", "probe"});
     CHECK(searched.by == ConnectBy::search && searched.host.empty() && searched.probe == "probe a",
@@ -371,19 +378,18 @@ void firstConnection() {
 void noJLinkLibrary() {
     using uc_log::printer::Backend;
     using uc_log::printer::backendMissing;
-    auto const                      byDefault = parse(printerArgs());
-    uc_log::printer::PrinterOptions o{uc_log::test::need(byDefault, "the options")};
-    CHECK(backendMissing(o, true).empty(),
+    auto const                            byDefault = parse(printerArgs());
+    uc_log::printer::PrinterOptions const o{uc_log::test::need(byDefault, "the options")};
+    CHECK(backendMissing(o.backend, true).empty(),
           "with the library a J-Link is the backend unless another is named");
-    auto const why = backendMissing(o, false);
+    auto const why = backendMissing(o.backend, false);
     CHECK(why.contains("built without SEGGER's J-Link library"),
           "without it the printer says why it ends");
     CHECK(why.contains("--backend probe") && why.contains("KVASIR_DEBUG_PROBE")
             && why.contains("install SEGGER's J-Link software"),
           "and names both ways on");
     CHECK(why.contains("RP2350 only"), "with the only chip a Kvasir probe takes");
-    o.backend = Backend::probe;
-    CHECK(backendMissing(o, false).empty(), "on a Kvasir probe it runs without it");
+    CHECK(backendMissing(Backend::probe, false).empty(), "on a Kvasir probe it runs without it");
 }
 }   // namespace
 

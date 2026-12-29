@@ -56,7 +56,6 @@ public:
       : model_{model}
       , messages_{model.messages()}
       , builds_{model.builds()}
-      , probeBackend_{options.probeBackend}
       , stats_{options.stats} {
         if(options.frameInterval != std::chrono::microseconds::zero()) {
             pacer_.setInterval(options.frameInterval);
@@ -174,7 +173,9 @@ public:
               }});
         app_->setCompiledFilter(&compiledFilter_);
         app_->setMetricSource(&store_);
-        app_->setConnection(initial, probeBackend_);
+        app_->setConnection(initial);
+        app_->printer.jlinkRefused  = target_->backendRefused(Backend::jlink);
+        app_->printer.kvasirRefused = target_->backendRefused(Backend::probe);
         checkSize();
         frame();
 
@@ -187,6 +188,9 @@ public:
         // a second; a frame that changed nothing draws nothing
         heartbeat_ = [this] {
             requestFrame();
+            if(app_->probesDue(std::chrono::steady_clock::now())) {
+                target_->refreshProbes(TargetPort::ProbeKinds::kvasir);
+            }
             ::rtxui::PostDelayedTask(heartbeat_, std::chrono::milliseconds{1000});
         };
         ::rtxui::PostDelayedTask(heartbeat_, std::chrono::milliseconds{1000});
@@ -260,7 +264,6 @@ private:
     std::size_t           messageClears_{0};
     std::uint64_t         buildSeen_{std::numeric_limits<std::uint64_t>::max()};
     std::atomic<bool>     exporting_{false};
-    bool probeBackend_;   // --backend probe: the debugger page speaks of Kvasir probes
     // --ui_stats: what the window cost, said at the end
     bool                             stats_;
     std::size_t                      wakes_{0};
