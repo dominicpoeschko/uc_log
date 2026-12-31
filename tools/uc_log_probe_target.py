@@ -63,7 +63,8 @@ def usable(control: Path, mine: Where) -> int:
             f"({who}) does not say which probe it is on ({type(e).__name__}: {e}); is it an older program, start it anew") from e
     if now.changes:
         if compare(mine, now.where) != SAME:
-            raise Refused(f"({who}) was connected to {now.where.text} in its window")
+            raise Refused(
+                f"({who}) was connected to {now.where.text} in its window")
     elif found is not None and compare(mine, where(found[1])) == OTHER:
         raise Refused(f"({who}) sits on {where(found[1]).text}")
     return now.changes

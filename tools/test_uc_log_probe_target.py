@@ -239,7 +239,8 @@ class Dispatch(unittest.TestCase):
         printer.connected = {"backend": "jlink", "by": "usb",
                              "host": "", "probe": "Some J-Link", "changes": 1}
         with contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(self.run_script("flash", "--log-dir", str(self.log_dir)), 1)
+            self.assertEqual(self.run_script(
+                "flash", "--log-dir", str(self.log_dir)), 1)
         self.assertIn(
             "(pid 4000) was connected to J-Link 'Some J-Link' in its window, ", err.getvalue())
         self.assertEqual(printer.requests(), [])
@@ -329,7 +330,8 @@ class Dispatch(unittest.TestCase):
         try:
             self.assertEqual(self.run_script(
                 "flash", "--log-dir", str(deep)), 0)
-            self.assertEqual(printer.requests(), [{"cmd": "flash", "changes": 0}])
+            self.assertEqual(printer.requests(), [
+                             {"cmd": "flash", "changes": 0}])
         finally:
             printer.stop()
             self.printers.remove(printer)
@@ -342,12 +344,17 @@ class PrinterProbe(unittest.TestCase):
 
     def test_the_probe_a_printer_answers(self):
         for now, found in ((("jlink", "usb", "", ""), place.Where("jlink", "", "", "")),
-                           (("jlink", "usb", "", "Some"), place.Where("jlink", "", "", "Some")),
-                           (("jlink", "address", "192.0.2.7", ""), place.Where("jlink", "", "192.0.2.7", "")),
-                           (("probe", "usb", "", ""), place.Where("probe", "any", "", "")),
-                           (("probe", "usb", "", "0BADF00D"), place.Where("probe", "0BADF00D", "", "")),
+                           (("jlink", "usb", "", "Some"),
+                            place.Where("jlink", "", "", "Some")),
+                           (("jlink", "address", "192.0.2.7", ""),
+                            place.Where("jlink", "", "192.0.2.7", "")),
+                           (("probe", "usb", "", ""), place.Where(
+                               "probe", "any", "", "")),
+                           (("probe", "usb", "", "0BADF00D"),
+                            place.Where("probe", "0BADF00D", "", "")),
                            # an address kept from before is not where it is
-                           (("probe", "search", "192.0.2.7", "bench"), place.Where("probe", "", "", "bench")),
+                           (("probe", "search", "192.0.2.7", "bench"),
+                            place.Where("probe", "", "", "bench")),
                            (("probe", "address", "192.0.2.7", ""), place.Where("probe", "", "192.0.2.7", ""))):
             with self.subTest(now):
                 self.assertEqual(place.where_now(
